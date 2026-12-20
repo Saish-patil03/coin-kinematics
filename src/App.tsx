@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { OpticalViewport } from './components/OpticalViewport';
-import { TelemetryInspector } from './components/TelemetryInspector';
-import { TopInstrumentBar } from './components/TopInstrumentBar';
+import { FolderOpen, Play, Square } from 'lucide-react';
+import { CoinViewport } from './components/CoinViewport';
 import {
+  CAPTURE_FPS_OPTIONS,
   COIN_PRESETS,
   DEFAULT_CV_CONFIG,
   DEFAULT_SYNTHETIC_CONFIG,
@@ -15,16 +15,12 @@ import {
 import { DeterministicCoinSimulator } from './simulator/coinSimulator';
 import type {
   CalibrationState,
+  CaptureFps,
   CoinFace,
   CvFrameTelemetry,
-  HudOverlayOptions,
   InputSourceMode,
   KinematicsPrediction,
-  OrbTemplateStatus,
-  OrbVerificationResult,
-  SyntheticConfig,
   TrackedSample,
-  TrialRecord,
   WorkerInitStatus,
   WorkerOutboundMessage,
 } from './types/kinematics';
@@ -77,36 +73,17 @@ export const App: React.FC = () => {
     initialFace: 'HEADS',
   });
 
-  const [synthConfig, setSynthConfig] = useState<SyntheticConfig>(DEFAULT_SYNTHETIC_CONFIG);
-  const [hudOptions, setHudOptions] = useState<HudOverlayOptions>({
-    showEllipse: true,
-    showParabola: true,
-    showCatchLine: true,
-    showHudReadout: true,
-  });
-
   const [workerStatus, setWorkerStatus] = useState<WorkerInitStatus>('booting');
   const [workerError, setWorkerError] = useState<string | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [isPlayingSlow, setIsPlayingSlow] = useState<boolean>(false);
-  const [lastCvProcessingMs, setLastCvProcessingMs] = useState<number | null>(null);
+  const [videoName, setVideoName] = useState<string | null>(null);
 
   const [samples, setSamples] = useState<TrackedSample[]>([]);
   const [activeSampleIndex, setActiveSampleIndex] = useState<number>(-1);
   const [prediction, setPrediction] = useState<KinematicsPrediction>(() =>
     createIdlePrediction('HEADS', 240)
   );
-
-  const [orbStatus, setOrbStatus] = useState<OrbTemplateStatus>({
-    headsLoaded: false,
-    tailsLoaded: false,
-    headsKeypoints: 0,
-    tailsKeypoints: 0,
-  });
-  const [orbResult, setOrbResult] = useState<OrbVerificationResult | null>(null);
-  const [trials, setTrials] = useState<TrialRecord[]>([]);
-
-  const [videoLoadedName, setVideoLoadedName] = useState<string | null>(null);
 
   const sourceCanvasRef = useRef<HTMLCanvasElement>(null);
   const hiddenVideoRef = useRef<HTMLVideoElement>(null);
@@ -115,24 +92,17 @@ export const App: React.FC = () => {
 
   const pendingTelemetryResolveRef = useRef<((tel: CvFrameTelemetry) => void) | null>(null);
   const pendingTelemetryRejectRef = useRef<((err: Error) => void) | null>(null);
-  const pendingOrbResolveRef = useRef<((res: OrbVerificationResult) => void) | null>(null);
 
   const analysisRunIdRef = useRef<number>(0);
   const slowPlayRunIdRef = useRef<number>(0);
   const stepFrameIndexRef = useRef<number>(0);
   const launchOffsetSecRef = useRef<number | null>(null);
   const pendingVideoAutoRunRef = useRef<boolean>(false);
+
   const samplesRef = useRef<TrackedSample[]>([]);
   const predictionRef = useRef<KinematicsPrediction>(prediction);
-
   const calibrationRef = useRef<CalibrationState>(calibration);
   calibrationRef.current = calibration;
-
-  const orbStatusRef = useRef<OrbTemplateStatus>(orbStatus);
-  orbStatusRef.current = orbStatus;
-
-  const synthConfigRef = useRef<SyntheticConfig>(synthConfig);
-  synthConfigRef.current = synthConfig;
 
   const frameSizeRef = useRef(frameSize);
   frameSizeRef.current = frameSize;
@@ -150,7 +120,6 @@ export const App: React.FC = () => {
     )
   );
 
-  // Initialize OpenCV.js WASM Web Worker (classic IIFE worker matching vite.config.ts)
   useEffect(() => {
     const worker = new Worker(new URL('./workers/cvWorker.ts', import.meta.url), {
       type: 'classic',
@@ -161,11 +130,8 @@ export const App: React.FC = () => {
       const msg = event.data;
       if (msg.type === 'STATUS') {
         setWorkerStatus(msg.status);
-        if (msg.status === 'error') {
-          setWorkerError(msg.detail);
-        } else if (msg.status === 'ready') {
-          setWorkerError(null);
-        }
+        if (msg.status === 'error') setWorkerError(msg.detail);
+        else if (msg.status === 'ready') setWorkerError(null);
         return;
       }
       if (msg.type === 'TELEMETRY') {
@@ -173,17 +139,6 @@ export const App: React.FC = () => {
         pendingTelemetryResolveRef.current = null;
         pendingTelemetryRejectRef.current = null;
         resolve?.(msg.telemetry);
-        return;
-      }
-      if (msg.type === 'ORB_TEMPLATE_ACK') {
-        setOrbStatus(msg.templateStatus);
-        return;
-      }
-      if (msg.type === 'ORB_RESULT') {
-        setOrbResult(msg.result);
-        const resolve = pendingOrbResolveRef.current;
-        pendingOrbResolveRef.current = null;
-        resolve?.(msg.result);
         return;
       }
       if (msg.type === 'ERROR') {
@@ -198,7 +153,7 @@ export const App: React.FC = () => {
 
     worker.onerror = (err) => {
       setWorkerStatus('error');
-      setWorkerError(err.message || 'Web Worker failed to load');
+      setWorkerError(err.message || 'OpenCV worker error');
     };
 
     worker.postMessage({ type: 'INIT' });
@@ -208,27 +163,23 @@ export const App: React.FC = () => {
       slowPlayRunIdRef.current++;
       worker.terminate();
       workerRef.current = null;
-      if (videoUrlRef.current) {
-        URL.revokeObjectURL(videoUrlRef.current);
-      }
+      if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
     };
   }, []);
 
   useEffect(() => {
-    simulatorRef.current.updateConfig(synthConfig);
-  }, [synthConfig]);
-
-  useEffect(() => {
+    simulatorRef.current.updateConfig({
+      ...DEFAULT_SYNTHETIC_CONFIG,
+      initialFace: calibration.initialFace,
+    });
     simulatorRef.current.updateGeometry(
       calibration.catchPlaneNormalizedY,
       calibration.coinDiameterMm
     );
-  }, [calibration.catchPlaneNormalizedY, calibration.coinDiameterMm]);
+  }, [calibration.initialFace, calibration.catchPlaneNormalizedY, calibration.coinDiameterMm]);
 
   const sendBackgroundBuffer = useCallback((img: ImageData) => {
-    const worker = workerRef.current;
-    if (!worker) return;
-    worker.postMessage(
+    workerRef.current?.postMessage(
       {
         type: 'SET_BACKGROUND',
         frameId: 0,
@@ -251,9 +202,7 @@ export const App: React.FC = () => {
     if (!ctx) return;
 
     simulatorRef.current.renderBackground(ctx);
-    const bgImg = ctx.getImageData(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-    sendBackgroundBuffer(bgImg);
-
+    sendBackgroundBuffer(ctx.getImageData(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT));
     const frame0 = simulatorRef.current.evaluateFrame(0, calibrationRef.current.captureFps);
     simulatorRef.current.renderFrame(ctx, frame0);
   }, [sendBackgroundBuffer]);
@@ -299,43 +248,8 @@ export const App: React.FC = () => {
     []
   );
 
-  const verifyCurrentFrameWithOrb = useCallback((): Promise<OrbVerificationResult | null> => {
-    return new Promise((resolve) => {
-      const worker = workerRef.current;
-      const canvas = sourceCanvasRef.current;
-      if (!worker || !canvas || !orbStatusRef.current.headsLoaded || !orbStatusRef.current.tailsLoaded) {
-        resolve(null);
-        return;
-      }
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) {
-        resolve(null);
-        return;
-      }
-      const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const lastSample = samplesRef.current[samplesRef.current.length - 1];
-      const maxAxis = predictionRef.current.maxMajorAxisPx ?? 56;
-      const cropHint = lastSample
-        ? { cx: lastSample.cxPx, cy: lastSample.cyPx, radiusPx: maxAxis * 0.5 }
-        : undefined;
-
-      pendingOrbResolveRef.current = resolve;
-      worker.postMessage(
-        {
-          type: 'VERIFY_LANDED_ORB',
-          width: canvas.width,
-          height: canvas.height,
-          buffer: img.data.buffer,
-          cropHint,
-        },
-        [img.data.buffer]
-      );
-    });
-  }, []);
-
   const ingestTelemetrySample = useCallback(
     (tel: CvFrameTelemetry, frameIndex: number, videoTimeSec: number) => {
-      setLastCvProcessingMs(tel.processingMs);
       if (!tel.detection.found) return;
 
       const cal = calibrationRef.current;
@@ -395,8 +309,6 @@ export const App: React.FC = () => {
       launchOffsetSecRef.current = null;
       setIsAnalyzing(false);
       setIsPlayingSlow(false);
-      setOrbResult(null);
-      setLastCvProcessingMs(null);
       samplesRef.current = [];
       setSamples([]);
       setActiveSampleIndex(-1);
@@ -411,63 +323,17 @@ export const App: React.FC = () => {
       if (mode === 'synthetic') {
         setFrameSize({ width: CANVAS_WIDTH, height: CANVAS_HEIGHT });
         prepareSynthPreviewAndBg();
-      } else {
-        const video = hiddenVideoRef.current;
-        const canvas = sourceCanvasRef.current;
-        if (video && canvas && video.readyState >= 2) {
-          const rawW = video.videoWidth || CANVAS_WIDTH;
-          const rawH = video.videoHeight || CANVAS_HEIGHT;
-          const scale = Math.min(1, 720 / Math.max(rawW, rawH));
-          const vw = Math.max(64, Math.round(rawW * scale));
-          const vh = Math.max(64, Math.round(rawH * scale));
-          if (canvas.width !== vw || canvas.height !== vh) {
-            canvas.width = vw;
-            canvas.height = vh;
-          }
-          setFrameSize({ width: vw, height: vh });
-          const ctx = canvas.getContext('2d', { willReadFrequently: true });
-          if (ctx) {
-            ctx.drawImage(video, 0, 0, vw, vh);
-            sendBackgroundBuffer(ctx.getImageData(0, 0, vw, vh));
-          }
-        }
       }
     },
-    [prepareSynthPreviewAndBg, sendBackgroundBuffer]
-  );
-
-  const logCompletedTrial = useCallback(
-    (actualFace: CoinFace | null, orbVerdict: OrbVerificationResult | null) => {
-      const pred = predictionRef.current;
-      if (pred.totalSampleCount < 4) return;
-      const cal = calibrationRef.current;
-      const preset = COIN_PRESETS.find((p) => p.id === cal.coinPresetId);
-      const record: TrialRecord = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        createdAt: new Date().toISOString(),
-        sourceMode: sourceModeRef.current,
-        captureFps: cal.captureFps,
-        coinLabel: preset ? preset.label : `${cal.coinDiameterMm}mm`,
-        initialFace: cal.initialFace,
-        predictedFace: pred.predictedFace,
-        actualFace,
-        confidenceScore: pred.confidence.totalScore,
-        flipHz: pred.flipHz,
-        predictedHalfTurnsN: pred.predictedHalfTurnsN,
-        wobbleFlag: pred.wobbleFlag,
-        orbVerifiedFace: orbVerdict ? orbVerdict.matchedFace : null,
-      };
-      setTrials((prev) => [record, ...prev].slice(0, 30));
-    },
-    []
+    [prepareSynthPreviewAndBg]
   );
 
   const executeStepForMode = useCallback(
-    async (mode: InputSourceMode): Promise<{ done: boolean; trueFace: CoinFace | null }> => {
+    async (mode: InputSourceMode): Promise<boolean> => {
       const canvas = sourceCanvasRef.current;
-      if (!canvas) return { done: true, trueFace: null };
+      if (!canvas) return true;
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return { done: true, trueFace: null };
+      if (!ctx) return true;
 
       const cal = calibrationRef.current;
 
@@ -478,22 +344,17 @@ export const App: React.FC = () => {
         const tel = await processCanvasFrameInWorker(idx + 1, state.tSec);
         ingestTelemetrySample(tel, idx, state.tSec);
         stepFrameIndexRef.current = idx + 1;
-        return {
-          done: state.finished,
-          trueFace: state.finished ? state.trueFace : null,
-        };
+        return state.finished;
       }
 
       const video = hiddenVideoRef.current;
       const duration = video?.duration;
-      if (!video || !duration || !Number.isFinite(duration)) return { done: true, trueFace: null };
+      if (!video || !duration || !Number.isFinite(duration)) return true;
 
       const idx = stepFrameIndexRef.current + 1;
       const videoDt = cal.videoTiming === 'slowmo-30fps' ? 1 / 30 : 1 / cal.captureFps;
       const targetVideoSec = idx * videoDt;
-      if (targetVideoSec > duration) {
-        return { done: true, trueFace: null };
-      }
+      if (targetVideoSec > duration) return true;
 
       await seekVideoTo(video, targetVideoSec);
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
@@ -503,10 +364,7 @@ export const App: React.FC = () => {
       ingestTelemetrySample(tel, idx, targetVideoSec);
       stepFrameIndexRef.current = idx;
 
-      return {
-        done: targetVideoSec + videoDt > duration,
-        trueFace: null,
-      };
+      return targetVideoSec + videoDt > duration;
     },
     [processCanvasFrameInWorker, ingestTelemetrySample]
   );
@@ -536,25 +394,11 @@ export const App: React.FC = () => {
         }
 
         let finished = false;
-        let trueFace: CoinFace | null = null;
-
         while (!finished && analysisRunIdRef.current === runId) {
-          const res = await executeStepForMode(mode);
-          finished = res.done;
-          if (res.trueFace) trueFace = res.trueFace;
+          finished = await executeStepForMode(mode);
           if (!finished) {
-            await sleep(synthConfigRef.current.stepDelayMs);
+            await sleep(DEFAULT_SYNTHETIC_CONFIG.stepDelayMs);
           }
-        }
-
-        if (analysisRunIdRef.current === runId) {
-          const orbVerdict = await verifyCurrentFrameWithOrb();
-          const finalActual =
-            trueFace ??
-            (orbVerdict && orbVerdict.matchedFace !== 'INCONCLUSIVE'
-              ? orbVerdict.matchedFace
-              : null);
-          logCompletedTrial(finalActual, orbVerdict);
         }
       } finally {
         if (analysisRunIdRef.current === runId) {
@@ -562,15 +406,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [
-      workerStatus,
-      isAnalyzing,
-      resetRun,
-      executeStepForMode,
-      verifyCurrentFrameWithOrb,
-      logCompletedTrial,
-      sendBackgroundBuffer,
-    ]
+    [workerStatus, isAnalyzing, resetRun, executeStepForMode, sendBackgroundBuffer]
   );
 
   const handleUploadVideo = useCallback(
@@ -579,13 +415,11 @@ export const App: React.FC = () => {
       sourceModeRef.current = 'slowmo-video';
       setWorkerError(null);
       resetRun('slowmo-video');
+      setVideoName(file.name);
 
-      if (videoUrlRef.current) {
-        URL.revokeObjectURL(videoUrlRef.current);
-      }
+      if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
       const url = URL.createObjectURL(file);
       videoUrlRef.current = url;
-      setVideoLoadedName(file.name);
 
       const video = hiddenVideoRef.current;
       if (!video) return;
@@ -595,7 +429,7 @@ export const App: React.FC = () => {
         await new Promise<void>((resolve, reject) => {
           const timer = setTimeout(() => {
             cleanup();
-            reject(new Error('Timed out decoding video file'));
+            reject(new Error('Timed out decoding video'));
           }, 12000);
           const onLoaded = () => {
             cleanup();
@@ -603,7 +437,7 @@ export const App: React.FC = () => {
           };
           const onErr = () => {
             cleanup();
-            reject(new Error('Unsupported video codec or format (try H.264 MP4 or WebM)'));
+            reject(new Error('Unsupported video format (use MP4 or WebM)'));
           };
           const cleanup = () => {
             clearTimeout(timer);
@@ -716,91 +550,27 @@ export const App: React.FC = () => {
     }
   }, [isPlayingSlow, isAnalyzing, activeSampleIndex, renderScrubbedFrame]);
 
-  const handleLoadSyntheticOrbTemplates = useCallback(() => {
-    const worker = workerRef.current;
-    if (!worker || workerStatus !== 'ready') return;
-    (['HEADS', 'TAILS'] as CoinFace[]).forEach((face) => {
-      const img = simulatorRef.current.renderTemplateImageData(face, 140);
-      worker.postMessage(
-        {
-          type: 'SET_ORB_TEMPLATE',
-          face,
-          width: img.width,
-          height: img.height,
-          buffer: img.data.buffer,
-        },
-        [img.data.buffer]
-      );
-    });
-  }, [workerStatus]);
-
-  const handleCaptureCurrentOrbTemplate = useCallback(
-    (face: CoinFace) => {
-      const canvas = sourceCanvasRef.current;
-      const worker = workerRef.current;
-      if (!canvas || !worker || workerStatus !== 'ready') return;
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return;
-
-      const active =
-        activeSampleIndex >= 0 && activeSampleIndex < samplesRef.current.length
-          ? samplesRef.current[activeSampleIndex]
-          : null;
-      const size = active ? Math.max(96, Math.round(active.majorAxisPx * 1.8)) : 128;
-      const cx = active ? active.cxPx : canvas.width * 0.5;
-      const cy = active ? active.cyPx : canvas.height * 0.5;
-      const x0 = Math.max(0, Math.min(canvas.width - size, Math.round(cx - size * 0.5)));
-      const y0 = Math.max(0, Math.min(canvas.height - size, Math.round(cy - size * 0.5)));
-
-      const img = ctx.getImageData(x0, y0, size, size);
-      worker.postMessage(
-        {
-          type: 'SET_ORB_TEMPLATE',
-          face,
-          width: img.width,
-          height: img.height,
-          buffer: img.data.buffer,
-        },
-        [img.data.buffer]
-      );
-    },
-    [workerStatus, activeSampleIndex]
+  // Simple native SVG aspect-ratio plot
+  const svgW = 320;
+  const svgH = 110;
+  const pad = 12;
+  const maxT = Math.max(
+    0.45,
+    prediction.tCatchSec ?? 0,
+    samples.length > 0 ? samples[samples.length - 1].tSec : 0.45
   );
+  const mapX = (t: number) => pad + Math.max(0, Math.min(1, t / maxT)) * (svgW - pad * 2);
+  const mapY = (r: number) => pad + (1 - Math.max(0, Math.min(1, r))) * (svgH - pad * 2);
+  const cutoffX = prediction.cutoffTimeSec !== null ? mapX(prediction.cutoffTimeSec) : null;
+  const ratioPath = samples
+    .map((s, i) => `${i === 0 ? 'M' : 'L'} ${mapX(s.tSec).toFixed(1)} ${mapY(s.aspectRatio).toFixed(1)}`)
+    .join(' ');
 
-  const handleUploadOrbTemplate = useCallback(
-    (face: CoinFace, file: File) => {
-      const worker = workerRef.current;
-      if (!worker || workerStatus !== 'ready') return;
-      const url = URL.createObjectURL(file);
-      const imgEl = new Image();
-      imgEl.onload = () => {
-        const size = 160;
-        const off = document.createElement('canvas');
-        off.width = size;
-        off.height = size;
-        const ctx = off.getContext('2d')!;
-        ctx.drawImage(imgEl, 0, 0, size, size);
-        const data = ctx.getImageData(0, 0, size, size);
-        worker.postMessage(
-          {
-            type: 'SET_ORB_TEMPLATE',
-            face,
-            width: data.width,
-            height: data.height,
-            buffer: data.data.buffer,
-          },
-          [data.data.buffer]
-        );
-        URL.revokeObjectURL(url);
-      };
-      imgEl.onerror = () => URL.revokeObjectURL(url);
-      imgEl.src = url;
-    },
-    [workerStatus]
-  );
+  const hasError = workerStatus === 'error' || workerError !== null;
+  const conf = prediction.confidence;
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0B0C0E] text-[#E8EAED]">
+    <div className="min-h-screen bg-[#0B0C0E] text-[#E8EAED]">
       <video
         ref={hiddenVideoRef}
         playsInline
@@ -809,99 +579,280 @@ export const App: React.FC = () => {
         className="pointer-events-none fixed left-0 top-0 h-[2px] w-[2px] opacity-[0.001]"
       />
 
-      <TopInstrumentBar
-        workerStatus={workerStatus}
-        workerError={workerError}
-        isAnalyzing={isAnalyzing}
-        isPlayingSlow={isPlayingSlow}
-        calibration={calibration}
-        onUpdateCalibration={(patch) =>
-          setCalibration((prev) => ({ ...prev, ...patch }))
-        }
-        onUploadVideo={(file) => {
-          void handleUploadVideo(file);
-        }}
-        onRunSyntheticTest={() => {
-          void runAnalysisSequence('synthetic');
-        }}
-        onStopAnalysis={() => {
-          analysisRunIdRef.current++;
-          setIsAnalyzing(false);
-        }}
-        onSyncInitialFace={(face) =>
-          setSynthConfig((prev) => ({ ...prev, initialFace: face }))
-        }
-      />
+      {/* Minimal Header */}
+      <header className="border-b border-[#22262E] bg-[#121418]">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+          <div className="flex items-center gap-3">
+            <span className="font-mono text-sm font-semibold tracking-wider text-[#E8EAED]">
+              COIN.KINEMATICS
+            </span>
+            <span
+              className={`font-mono text-xs ${
+                hasError
+                  ? 'text-[#EF4444]'
+                  : isAnalyzing
+                    ? 'text-[#F59E0B]'
+                    : workerStatus === 'ready'
+                      ? 'text-[#10B981]'
+                      : 'text-[#7C8494]'
+              }`}
+            >
+              ●{' '}
+              {hasError
+                ? workerError ?? 'WASM Error'
+                : isAnalyzing
+                  ? 'Analyzing...'
+                  : workerStatus === 'ready'
+                    ? 'OpenCV Ready'
+                    : 'Loading OpenCV...'}
+            </span>
+          </div>
 
-      <main className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[68fr_32fr]">
-        <OpticalViewport
-          sourceCanvasRef={sourceCanvasRef}
-          frameWidth={frameSize.width}
-          frameHeight={frameSize.height}
-          sourceMode={sourceMode}
-          samples={samples}
-          activeSampleIndex={activeSampleIndex}
-          prediction={prediction}
-          calibration={calibration}
-          synthConfig={synthConfig}
-          hudOptions={hudOptions}
-          lastCvProcessingMs={lastCvProcessingMs}
-          isAnalyzing={isAnalyzing}
-          isPlayingSlow={isPlayingSlow}
-          videoLoadedName={videoLoadedName}
-          onToggleHudOption={(key) =>
-            setHudOptions((prev) => ({ ...prev, [key]: !prev[key] }))
-          }
-          onChangeCatchPlane={(normalizedY) =>
-            setCalibration((prev) => ({ ...prev, catchPlaneNormalizedY: normalizedY }))
-          }
-          onUpdateSynthConfig={(patch) =>
-            setSynthConfig((prev) => ({ ...prev, ...patch }))
-          }
-          onUpdateCalibration={(patch) =>
-            setCalibration((prev) => ({ ...prev, ...patch }))
-          }
-          onScrubIndex={(idx) => {
-            slowPlayRunIdRef.current++;
-            setIsPlayingSlow(false);
-            void renderScrubbedFrame(idx);
-          }}
-          onToggleSlowPlay={() => {
-            void handleToggleSlowPlay();
-          }}
-          onStepOrAnalyzeVideo={() => {
-            void runAnalysisSequence('slowmo-video');
-          }}
-          onResetRun={() => resetRun()}
-        />
+          <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+            <select
+              value={calibration.captureFps}
+              onChange={(e) =>
+                setCalibration((prev) => ({
+                  ...prev,
+                  captureFps: parseInt(e.target.value, 10) as CaptureFps,
+                }))
+              }
+              className="border border-[#22262E] bg-[#0B0C0E] px-2 py-1 text-[#E8EAED] rounded-[2px]"
+              title="Capture FPS"
+            >
+              {CAPTURE_FPS_OPTIONS.map((fps) => (
+                <option key={fps} value={fps}>
+                  {fps} fps
+                </option>
+              ))}
+            </select>
 
-        <TelemetryInspector
-          sourceMode={sourceMode}
-          samples={samples}
-          activeSampleIndex={activeSampleIndex}
-          prediction={prediction}
-          orbStatus={orbStatus}
-          orbResult={orbResult}
-          trials={trials}
-          onUploadOrbTemplate={handleUploadOrbTemplate}
-          onCaptureCurrentOrbTemplate={handleCaptureCurrentOrbTemplate}
-          onLoadSyntheticOrbTemplates={handleLoadSyntheticOrbTemplates}
-          onVerifyLandedOrb={() => {
-            void verifyCurrentFrameWithOrb();
-          }}
-          onClearOrbTemplates={() => {
-            setOrbResult(null);
-            workerRef.current?.postMessage({ type: 'CLEAR_ORB_TEMPLATES' });
-          }}
-          onMarkActualOutcome={(face) => {
-            setTrials((prev) => {
-              if (prev.length === 0) return prev;
-              const [first, ...rest] = prev;
-              return [{ ...first, actualFace: face }, ...rest];
-            });
-          }}
-          onClearTrials={() => setTrials([])}
-        />
+            <select
+              value={calibration.coinPresetId}
+              onChange={(e) => {
+                const preset = COIN_PRESETS.find((p) => p.id === e.target.value);
+                if (preset) {
+                  setCalibration((prev) => ({
+                    ...prev,
+                    coinPresetId: preset.id,
+                    coinDiameterMm: preset.diameterMm,
+                  }));
+                }
+              }}
+              className="border border-[#22262E] bg-[#0B0C0E] px-2 py-1 text-[#E8EAED] rounded-[2px]"
+              title="Coin Diameter"
+            >
+              {COIN_PRESETS.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.label} ({c.diameterMm}mm)
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={calibration.initialFace}
+              onChange={(e) =>
+                setCalibration((prev) => ({
+                  ...prev,
+                  initialFace: e.target.value as CoinFace,
+                }))
+              }
+              className="border border-[#22262E] bg-[#0B0C0E] px-2 py-1 text-[#E8EAED] rounded-[2px]"
+              title="Initial Face Up"
+            >
+              <option value="HEADS">Start: Heads</option>
+              <option value="TAILS">Start: Tails</option>
+            </select>
+
+            <label className="flex cursor-pointer items-center gap-1.5 border border-[#22262E] bg-[#0B0C0E] px-3 py-1 text-[#E8EAED] hover:border-[#7C8494] rounded-[2px]">
+              <FolderOpen className="h-3.5 w-3.5 text-[#7C8494]" />
+              <span>{videoName ? 'Change Video' : 'Load Video'}</span>
+              <input
+                type="file"
+                accept="video/mp4,video/webm,video/quicktime,video/*"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) void handleUploadVideo(file);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+
+            {isAnalyzing ? (
+              <button
+                type="button"
+                onClick={() => {
+                  analysisRunIdRef.current++;
+                  setIsAnalyzing(false);
+                }}
+                className="flex items-center gap-1.5 border border-[#EF4444]/60 bg-[#EF4444]/15 px-3 py-1 font-semibold text-[#EF4444] rounded-[2px]"
+              >
+                <Square className="h-3 w-3 fill-current" />
+                Stop
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={workerStatus !== 'ready'}
+                onClick={() => void runAnalysisSequence('synthetic')}
+                className="flex items-center gap-1.5 border border-[#F59E0B]/60 bg-[#F59E0B]/15 px-3 py-1 font-semibold text-[#F59E0B] hover:bg-[#F59E0B]/25 disabled:opacity-40 rounded-[2px]"
+              >
+                <Play className="h-3 w-3 fill-current" />
+                Run 240fps Demo
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Clean 2-Column Main Content */}
+      <main className="mx-auto grid max-w-6xl grid-cols-1 gap-4 p-4 lg:grid-cols-12">
+        <div className="lg:col-span-8">
+          <CoinViewport
+            sourceCanvasRef={sourceCanvasRef}
+            frameWidth={frameSize.width}
+            frameHeight={frameSize.height}
+            samples={samples}
+            activeSampleIndex={activeSampleIndex}
+            prediction={prediction}
+            calibration={calibration}
+            isAnalyzing={isAnalyzing}
+            isPlayingSlow={isPlayingSlow}
+            onChangeCatchPlane={(normalizedY) =>
+              setCalibration((prev) => ({ ...prev, catchPlaneNormalizedY: normalizedY }))
+            }
+            onScrubIndex={(idx) => {
+              slowPlayRunIdRef.current++;
+              setIsPlayingSlow(false);
+              void renderScrubbedFrame(idx);
+            }}
+            onToggleSlowPlay={() => void handleToggleSlowPlay()}
+            onReset={() => resetRun()}
+          />
+          {videoName && (
+            <div className="mt-2 flex items-center justify-between font-mono text-xs text-[#7C8494]">
+              <span>Loaded clip: {videoName}</span>
+              <button
+                type="button"
+                disabled={isAnalyzing || workerStatus !== 'ready'}
+                onClick={() => void runAnalysisSequence('slowmo-video')}
+                className="text-[#10B981] underline hover:text-[#E8EAED] disabled:opacity-40"
+              >
+                Re-analyze video
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Simple Result Card */}
+        <div className="flex flex-col gap-3 lg:col-span-4">
+          <div className="border border-[#22262E] bg-[#121418] p-4 rounded-[4px]">
+            <div className="micro-label">PREDICTION (FIRST 35% OF FLIGHT)</div>
+            <div className="mt-2 flex items-baseline justify-between">
+              <span className="font-mono text-3xl font-bold text-[#E8EAED]">
+                {prediction.totalSampleCount === 0 ? '—' : prediction.predictedFace}
+              </span>
+              <span
+                className={`font-mono text-lg font-bold tabular-nums ${
+                  prediction.totalSampleCount === 0
+                    ? 'text-[#7C8494]'
+                    : conf.lowNyquistWarning
+                      ? 'text-[#EF4444]'
+                      : 'text-[#10B981]'
+                }`}
+              >
+                {prediction.totalSampleCount === 0 ? '0%' : `${conf.totalScore}%`}
+              </span>
+            </div>
+
+            {prediction.totalSampleCount > 0 && conf.lowNyquistWarning && (
+              <p className="mt-2 font-mono text-[11px] text-[#EF4444]">
+                Low FPS warning: Nyquist margin &lt; 6x ({conf.nyquistMargin?.toFixed(1) ?? '?'}x)
+              </p>
+            )}
+            {prediction.wobbleFlag && (
+              <p className="mt-2 font-mono text-[11px] text-[#F59E0B]">
+                Diaconis wobble detected (r &ge; 0.35)
+              </p>
+            )}
+
+            <div className="mt-4 grid grid-cols-2 gap-3 border-t border-[#22262E] pt-3 font-mono text-xs tabular-nums">
+              <div>
+                <div className="micro-label">SPIN RATE</div>
+                <div className="mt-0.5 text-sm font-semibold text-[#E8EAED]">
+                  {prediction.flipHz !== null ? `${prediction.flipHz.toFixed(1)} Hz` : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="micro-label">LAUNCH V_Y</div>
+                <div className="mt-0.5 text-sm font-semibold text-[#E8EAED]">
+                  {prediction.vyMetersPerSec !== null
+                    ? `${prediction.vyMetersPerSec.toFixed(2)} m/s`
+                    : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="micro-label">FLIGHT TIME</div>
+                <div className="mt-0.5 text-sm font-semibold text-[#E8EAED]">
+                  {prediction.tCatchSec !== null
+                    ? `${(prediction.tCatchSec * 1000).toFixed(0)} ms`
+                    : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="micro-label">HALF-TURNS</div>
+                <div className="mt-0.5 text-sm font-semibold text-[#F59E0B]">
+                  {prediction.predictedHalfTurnsN !== null ? prediction.predictedHalfTurnsN : '—'}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="border border-[#22262E] bg-[#121418] p-4 rounded-[4px]">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="micro-label">ASPECT RATIO b/a</span>
+              <span className="font-mono text-[11px] tabular-nums text-[#F59E0B]">
+                {prediction.observedCrossings} crossings
+              </span>
+            </div>
+            <svg viewBox={`0 0 ${svgW} ${svgH}`} className="w-full border border-[#22262E] bg-[#0B0C0E] rounded-[2px]">
+              {cutoffX !== null && (
+                <>
+                  <rect
+                    x={pad}
+                    y={pad}
+                    width={Math.max(0, cutoffX - pad)}
+                    height={svgH - pad * 2}
+                    fill="rgba(16, 185, 129, 0.08)"
+                  />
+                  <line
+                    x1={cutoffX}
+                    y1={pad}
+                    x2={cutoffX}
+                    y2={svgH - pad}
+                    stroke="#10B981"
+                    strokeDasharray="3 2"
+                  />
+                </>
+              )}
+              {ratioPath && (
+                <path d={ratioPath} fill="none" stroke="#E8EAED" strokeWidth="1.6" />
+              )}
+              {samples
+                .filter((s) => s.isHalfFlipCrossing)
+                .map((s) => (
+                  <circle
+                    key={s.id}
+                    cx={mapX(s.tSec)}
+                    cy={mapY(s.aspectRatio)}
+                    r="2.8"
+                    fill="#F59E0B"
+                  />
+                ))}
+            </svg>
+          </div>
+        </div>
       </main>
     </div>
   );
