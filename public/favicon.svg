@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#020617" />
+  <path
+    d="M10 48 C18 14, 46 14, 54 48"
+    stroke="#22d3ee"
+    stroke-width="2.5"
+    stroke-dasharray="4 3"
+    stroke-linecap="round"
+  />
+  <ellipse
+    cx="32"
+    cy="24"
+    rx="12"
+    ry="6.5"
+    transform="rotate(-14 32 24)"
+    fill="#f59e0b"
+    fill-opacity="0.22"
+    stroke="#fbbf24"
+    stroke-width="2.5"
+  />
+  <circle cx="32" cy="24" r="2.2" fill="#22d3ee" />
+  <line x1="12" y1="50" x2="52" y2="50" stroke="#10b981" stroke-width="2" stroke-linecap="round" />
+</svg>
