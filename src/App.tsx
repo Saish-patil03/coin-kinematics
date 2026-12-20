@@ -86,6 +86,7 @@ export const App: React.FC = () => {
   });
 
   const [workerStatus, setWorkerStatus] = useState<WorkerInitStatus>('booting');
+  const [workerError, setWorkerError] = useState<string | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [isPlayingSlow, setIsPlayingSlow] = useState<boolean>(false);
   const [lastCvProcessingMs, setLastCvProcessingMs] = useState<number | null>(null);
@@ -148,15 +149,22 @@ export const App: React.FC = () => {
     )
   );
 
-  // Initialize OpenCV.js WASM Web Worker
+  // Initialize OpenCV.js WASM Web Worker (classic IIFE worker matching vite.config.ts)
   useEffect(() => {
-    const worker = new Worker(new URL('./workers/cvWorker.ts', import.meta.url));
+    const worker = new Worker(new URL('./workers/cvWorker.ts', import.meta.url), {
+      type: 'classic',
+    });
     workerRef.current = worker;
 
     worker.onmessage = (event: MessageEvent<WorkerOutboundMessage>) => {
       const msg = event.data;
       if (msg.type === 'STATUS') {
         setWorkerStatus(msg.status);
+        if (msg.status === 'error') {
+          setWorkerError(msg.detail);
+        } else if (msg.status === 'ready') {
+          setWorkerError(null);
+        }
         return;
       }
       if (msg.type === 'TELEMETRY') {
@@ -178,6 +186,8 @@ export const App: React.FC = () => {
         return;
       }
       if (msg.type === 'ERROR') {
+        setWorkerStatus('error');
+        setWorkerError(msg.message);
         const reject = pendingTelemetryRejectRef.current;
         pendingTelemetryResolveRef.current = null;
         pendingTelemetryRejectRef.current = null;
@@ -185,8 +195,9 @@ export const App: React.FC = () => {
       }
     };
 
-    worker.onerror = () => {
+    worker.onerror = (err) => {
       setWorkerStatus('error');
+      setWorkerError(err.message || 'Web Worker failed to load');
     };
 
     worker.postMessage({ type: 'INIT' });
@@ -725,6 +736,7 @@ export const App: React.FC = () => {
 
       <TopInstrumentBar
         workerStatus={workerStatus}
+        workerError={workerError}
         isAnalyzing={isAnalyzing}
         isPlayingSlow={isPlayingSlow}
         calibration={calibration}

@@ -10,6 +10,7 @@ import type {
 
 interface TopInstrumentBarProps {
   workerStatus: WorkerInitStatus;
+  workerError: string | null;
   isAnalyzing: boolean;
   isPlayingSlow: boolean;
   calibration: CalibrationState;
@@ -22,6 +23,7 @@ interface TopInstrumentBarProps {
 
 export const TopInstrumentBar: React.FC<TopInstrumentBarProps> = ({
   workerStatus,
+  workerError,
   isAnalyzing,
   isPlayingSlow,
   calibration,
@@ -42,7 +44,7 @@ export const TopInstrumentBar: React.FC<TopInstrumentBarProps> = ({
 
   const statusLabel =
     workerStatus === 'error'
-      ? 'WASM ERR'
+      ? `ERR: ${workerError ?? 'WASM failed'}`
       : isAnalyzing
         ? 'ANALYZING'
         : isPlayingSlow
@@ -68,9 +70,18 @@ export const TopInstrumentBar: React.FC<TopInstrumentBarProps> = ({
           COIN.KINEMATICS // CV-01
         </span>
         <div className="h-3.5 w-px bg-[#22262E]" />
-        <div className="flex items-center gap-1.5 font-mono text-[11px] tabular-nums text-[#7C8494]">
-          <span className={`inline-block h-2 w-2 rounded-[1px] ${statusDotColor}`} />
-          <span className="text-[#E8EAED]">{statusLabel}</span>
+        <div
+          className="flex items-center gap-1.5 font-mono text-[11px] tabular-nums text-[#7C8494]"
+          title={workerError ?? undefined}
+        >
+          <span className={`inline-block h-2 w-2 shrink-0 rounded-[1px] ${statusDotColor}`} />
+          <span
+            className={`max-w-[260px] truncate ${
+              workerStatus === 'error' ? 'text-[#EF4444]' : 'text-[#E8EAED]'
+            }`}
+          >
+            {statusLabel}
+          </span>
         </div>
       </div>
 

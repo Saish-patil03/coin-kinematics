@@ -131,6 +131,7 @@ interface OpenCvRuntime {
   fitEllipse(points: CvMat): CvRotatedRect;
   minAreaRect(points: CvMat): CvRotatedRect;
   getBuildInformation?: () => string;
+  onRuntimeInitialized?: () => void;
 }
 
 interface WorkerScopeLike {
@@ -195,63 +196,31 @@ async function initOpenCvWasm(): Promise<OpenCvRuntime> {
   if (cv) return cv;
   if (initPromise) return initPromise;
 
-  initPromise = new Promise<OpenCvRuntime>((resolve, reject) => {
-    let settled = false;
-    let pollHandle: ReturnType<typeof setInterval> | null = null;
-    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
-
-    const cleanupTimers = () => {
-      if (pollHandle !== null) {
-        clearInterval(pollHandle);
-        pollHandle = null;
-      }
-      if (timeoutHandle !== null) {
-        clearTimeout(timeoutHandle);
-        timeoutHandle = null;
-      }
-    };
-
-    const finish = (runtime: OpenCvRuntime) => {
-      if (settled) return;
-      settled = true;
-      cleanupTimers();
-      cv = runtime;
-      const version = extractOpenCvVersion(runtime);
-      postStatus({
-        status: 'ready',
-        detail: `OpenCV ${version} WASM ready in worker`,
-        opencvVersion: version,
-      });
-      resolve(runtime);
-    };
-
-    const fail = (err: unknown) => {
-      if (settled) return;
-      settled = true;
-      cleanupTimers();
-      initPromise = null;
-      const message = err instanceof Error ? err.message : String(err);
-      postStatus({
-        status: 'error',
-        detail: `OpenCV.js WASM failed: ${message}`,
-      });
-      reject(new Error(message));
-    };
-
+  initPromise = (async (): Promise<OpenCvRuntime> => {
     postStatus({
       status: 'loading-wasm',
       detail: 'Loading OpenCV.js WASM in dedicated worker...',
     });
 
+    let resolveCallbackReady: ((runtime: OpenCvRuntime) => void) | null = null;
+    const callbackReadyPromise = new Promise<OpenCvRuntime>((resolve) => {
+      resolveCallbackReady = resolve;
+    });
+
+    const notifyRuntimeReady = () => {
+      if (isRuntimeReady(workerSelf.cv)) {
+        resolveCallbackReady?.(workerSelf.cv);
+      } else if (isRuntimeReady(workerSelf.Module)) {
+        resolveCallbackReady?.(workerSelf.Module);
+      }
+    };
+
     workerSelf.Module = {
-      onRuntimeInitialized: () => {
-        if (isRuntimeReady(workerSelf.cv)) finish(workerSelf.cv);
-        else if (isRuntimeReady(workerSelf.Module)) finish(workerSelf.Module);
-      },
+      onRuntimeInitialized: notifyRuntimeReady,
     };
 
     let loadedScript = false;
-    let lastError: unknown = null;
+    const loadErrors: string[] = [];
 
     for (const url of OPENCV_CDN_URLS) {
       try {
@@ -259,34 +228,83 @@ async function initOpenCvWasm(): Promise<OpenCvRuntime> {
         loadedScript = true;
         break;
       } catch (err) {
-        lastError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        loadErrors.push(`${url}: ${msg}`);
       }
     }
 
     if (!loadedScript) {
-      fail(lastError ?? new Error('Unable to load OpenCV.js script'));
-      return;
+      throw new Error(`Failed to import OpenCV.js (${loadErrors.join(' | ')})`);
     }
 
-    const exportedCv = workerSelf.cv;
-    if (exportedCv && typeof (exportedCv as Promise<OpenCvRuntime>).then === 'function') {
-      (exportedCv as Promise<OpenCvRuntime>).then(finish).catch(fail);
-      return;
+    const exportedCv = workerSelf.cv as unknown;
+    let runtime: OpenCvRuntime;
+
+    if (
+      exportedCv instanceof Promise ||
+      (exportedCv !== null &&
+        (typeof exportedCv === 'object' || typeof exportedCv === 'function') &&
+        typeof (exportedCv as { then?: unknown }).then === 'function')
+    ) {
+      const awaited = await (exportedCv as Promise<OpenCvRuntime>);
+      if (!isRuntimeReady(awaited)) {
+        throw new Error('OpenCV Promise resolved without a valid cv.Mat runtime');
+      }
+      runtime = awaited;
+    } else if (isRuntimeReady(exportedCv)) {
+      runtime = exportedCv;
+    } else {
+      if (exportedCv && typeof exportedCv === 'object') {
+        const cvObj = exportedCv as OpenCvRuntime;
+        const prevHook = cvObj.onRuntimeInitialized;
+        cvObj.onRuntimeInitialized = () => {
+          prevHook?.();
+          notifyRuntimeReady();
+        };
+      }
+
+      runtime = await new Promise<OpenCvRuntime>((resolve, reject) => {
+        let settled = false;
+        const pollHandle = setInterval(() => {
+          notifyRuntimeReady();
+        }, 50);
+        const timeoutHandle = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          clearInterval(pollHandle);
+          reject(new Error('Timed out waiting for OpenCV WASM onRuntimeInitialized'));
+        }, 30000);
+
+        callbackReadyPromise.then((readyRuntime) => {
+          if (settled) return;
+          settled = true;
+          clearInterval(pollHandle);
+          clearTimeout(timeoutHandle);
+          resolve(readyRuntime);
+        });
+      });
     }
 
-    if (isRuntimeReady(exportedCv)) {
-      finish(exportedCv);
-      return;
-    }
-
-    pollHandle = setInterval(() => {
-      if (isRuntimeReady(workerSelf.cv)) finish(workerSelf.cv);
-      else if (isRuntimeReady(workerSelf.Module)) finish(workerSelf.Module);
-    }, 50);
-
-    timeoutHandle = setTimeout(() => {
-      fail(new Error('Timed out waiting for OpenCV WASM runtime'));
-    }, 30000);
+    cv = runtime;
+    const version = extractOpenCvVersion(runtime);
+    postStatus({
+      status: 'ready',
+      detail: `OpenCV ${version} WASM ready in worker`,
+      opencvVersion: version,
+    });
+    return runtime;
+  })().catch((err: unknown) => {
+    initPromise = null;
+    const message = err instanceof Error ? err.message : String(err);
+    postStatus({
+      status: 'error',
+      detail: message,
+    });
+    workerSelf.postMessage({
+      type: 'ERROR',
+      message,
+    });
+    throw new Error(message);
   });
 
   return initPromise;
