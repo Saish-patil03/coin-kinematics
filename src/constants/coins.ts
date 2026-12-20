@@ -35,15 +35,15 @@ export const CAPTURE_FPS_OPTIONS: CaptureFps[] = [30, 60, 120, 240];
 
 export const DEFAULT_CV_CONFIG: CvPipelineConfig = {
   blurKernel: 5,
-  minDiffThreshold: 14,
-  minAreaPx: 140,
-  maxAreaPx: 32000,
-  minSolidity: 0.55,
+  minDiffThreshold: 12,
+  minAreaPx: 45,
+  maxAreaPx: 80000,
+  minSolidity: 0.45,
   roi: {
-    x: 0.05,
-    y: 0.04,
-    width: 0.9,
-    height: 0.92,
+    x: 0.03,
+    y: 0.03,
+    width: 0.94,
+    height: 0.94,
   },
 };
 

@@ -33,8 +33,10 @@ export const TopInstrumentBar: React.FC<TopInstrumentBarProps> = ({
   onStopAnalysis,
   onSyncInitialFace,
 }) => {
+  const hasError = workerStatus === 'error' || workerError !== null;
+
   const statusDotColor =
-    workerStatus === 'error'
+    hasError
       ? 'bg-[#EF4444]'
       : isAnalyzing
         ? 'bg-[#F59E0B]'
@@ -43,7 +45,7 @@ export const TopInstrumentBar: React.FC<TopInstrumentBarProps> = ({
           : 'bg-[#7C8494]';
 
   const statusLabel =
-    workerStatus === 'error'
+    hasError
       ? `ERR: ${workerError ?? 'WASM failed'}`
       : isAnalyzing
         ? 'ANALYZING'
@@ -77,7 +79,7 @@ export const TopInstrumentBar: React.FC<TopInstrumentBarProps> = ({
           <span className={`inline-block h-2 w-2 shrink-0 rounded-[1px] ${statusDotColor}`} />
           <span
             className={`max-w-[260px] truncate ${
-              workerStatus === 'error' ? 'text-[#EF4444]' : 'text-[#E8EAED]'
+              hasError ? 'text-[#EF4444]' : 'text-[#E8EAED]'
             }`}
           >
             {statusLabel}

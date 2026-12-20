@@ -365,7 +365,11 @@ export const OpticalViewport: React.FC<OpticalViewportProps> = ({
       <div className="relative flex min-h-0 flex-1 items-center justify-center bg-[#07080A] p-2">
         <div
           className="relative max-h-full max-w-full border border-[#22262E] bg-[#0B0C0E] select-none"
-          style={{ aspectRatio: `${frameWidth} / ${frameHeight}` }}
+          style={{
+            aspectRatio: `${frameWidth} / ${frameHeight}`,
+            width: frameWidth >= frameHeight ? '100%' : 'auto',
+            height: frameHeight > frameWidth ? '100%' : 'auto',
+          }}
           onPointerDown={(e) => {
             if (!hudOptions.showCatchLine) return;
             const rect = e.currentTarget.getBoundingClientRect();
@@ -389,8 +393,6 @@ export const OpticalViewport: React.FC<OpticalViewportProps> = ({
         >
           <canvas
             ref={sourceCanvasRef}
-            width={frameWidth}
-            height={frameHeight}
             className="block h-full w-full object-contain"
           />
           <canvas

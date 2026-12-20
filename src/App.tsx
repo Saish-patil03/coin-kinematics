@@ -121,6 +121,7 @@ export const App: React.FC = () => {
   const slowPlayRunIdRef = useRef<number>(0);
   const stepFrameIndexRef = useRef<number>(0);
   const launchOffsetSecRef = useRef<number | null>(null);
+  const pendingVideoAutoRunRef = useRef<boolean>(false);
   const samplesRef = useRef<TrackedSample[]>([]);
   const predictionRef = useRef<KinematicsPrediction>(prediction);
 
@@ -410,9 +411,29 @@ export const App: React.FC = () => {
       if (mode === 'synthetic') {
         setFrameSize({ width: CANVAS_WIDTH, height: CANVAS_HEIGHT });
         prepareSynthPreviewAndBg();
+      } else {
+        const video = hiddenVideoRef.current;
+        const canvas = sourceCanvasRef.current;
+        if (video && canvas && video.readyState >= 2) {
+          const rawW = video.videoWidth || CANVAS_WIDTH;
+          const rawH = video.videoHeight || CANVAS_HEIGHT;
+          const scale = Math.min(1, 720 / Math.max(rawW, rawH));
+          const vw = Math.max(64, Math.round(rawW * scale));
+          const vh = Math.max(64, Math.round(rawH * scale));
+          if (canvas.width !== vw || canvas.height !== vh) {
+            canvas.width = vw;
+            canvas.height = vh;
+          }
+          setFrameSize({ width: vw, height: vh });
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          if (ctx) {
+            ctx.drawImage(video, 0, 0, vw, vh);
+            sendBackgroundBuffer(ctx.getImageData(0, 0, vw, vh));
+          }
+        }
       }
     },
-    [prepareSynthPreviewAndBg]
+    [prepareSynthPreviewAndBg, sendBackgroundBuffer]
   );
 
   const logCompletedTrial = useCallback(
@@ -501,6 +522,19 @@ export const App: React.FC = () => {
       setIsAnalyzing(true);
 
       try {
+        if (mode === 'slowmo-video') {
+          const video = hiddenVideoRef.current;
+          const canvas = sourceCanvasRef.current;
+          if (video && canvas && video.readyState >= 2) {
+            await seekVideoTo(video, 0);
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            if (ctx) {
+              ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+              sendBackgroundBuffer(ctx.getImageData(0, 0, canvas.width, canvas.height));
+            }
+          }
+        }
+
         let finished = false;
         let trueFace: CoinFace | null = null;
 
@@ -535,6 +569,7 @@ export const App: React.FC = () => {
       executeStepForMode,
       verifyCurrentFrameWithOrb,
       logCompletedTrial,
+      sendBackgroundBuffer,
     ]
   );
 
@@ -542,6 +577,7 @@ export const App: React.FC = () => {
     async (file: File) => {
       setSourceMode('slowmo-video');
       sourceModeRef.current = 'slowmo-video';
+      setWorkerError(null);
       resetRun('slowmo-video');
 
       if (videoUrlRef.current) {
@@ -553,41 +589,74 @@ export const App: React.FC = () => {
 
       const video = hiddenVideoRef.current;
       if (!video) return;
-      video.src = url;
-      await new Promise<void>((resolve, reject) => {
-        const onLoaded = () => {
-          video.removeEventListener('loadeddata', onLoaded);
-          video.removeEventListener('error', onErr);
-          resolve();
-        };
-        const onErr = () => {
-          video.removeEventListener('loadeddata', onLoaded);
-          video.removeEventListener('error', onErr);
-          reject(new Error('Unsupported video format'));
-        };
-        video.addEventListener('loadeddata', onLoaded);
-        video.addEventListener('error', onErr);
-        video.load();
-      });
 
-      await seekVideoTo(video, 0);
+      try {
+        video.src = url;
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            cleanup();
+            reject(new Error('Timed out decoding video file'));
+          }, 12000);
+          const onLoaded = () => {
+            cleanup();
+            resolve();
+          };
+          const onErr = () => {
+            cleanup();
+            reject(new Error('Unsupported video codec or format (try H.264 MP4 or WebM)'));
+          };
+          const cleanup = () => {
+            clearTimeout(timer);
+            video.removeEventListener('loadeddata', onLoaded);
+            video.removeEventListener('canplay', onLoaded);
+            video.removeEventListener('error', onErr);
+          };
+          video.addEventListener('loadeddata', onLoaded);
+          video.addEventListener('canplay', onLoaded);
+          video.addEventListener('error', onErr);
+          video.load();
+        });
 
-      const vw = video.videoWidth || CANVAS_WIDTH;
-      const vh = video.videoHeight || CANVAS_HEIGHT;
-      setFrameSize({ width: vw, height: vh });
-      const canvas = sourceCanvasRef.current;
-      if (canvas) {
-        canvas.width = vw;
-        canvas.height = vh;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (ctx) {
-          ctx.drawImage(video, 0, 0, vw, vh);
-          sendBackgroundBuffer(ctx.getImageData(0, 0, vw, vh));
+        await seekVideoTo(video, 0);
+
+        const rawW = video.videoWidth || CANVAS_WIDTH;
+        const rawH = video.videoHeight || CANVAS_HEIGHT;
+        const scale = Math.min(1, 720 / Math.max(rawW, rawH));
+        const vw = Math.max(64, Math.round(rawW * scale));
+        const vh = Math.max(64, Math.round(rawH * scale));
+
+        const canvas = sourceCanvasRef.current;
+        if (canvas) {
+          if (canvas.width !== vw || canvas.height !== vh) {
+            canvas.width = vw;
+            canvas.height = vh;
+          }
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          if (ctx) {
+            ctx.drawImage(video, 0, 0, vw, vh);
+            sendBackgroundBuffer(ctx.getImageData(0, 0, vw, vh));
+          }
         }
+        setFrameSize({ width: vw, height: vh });
+
+        if (workerStatus === 'ready') {
+          await runAnalysisSequence('slowmo-video');
+        } else {
+          pendingVideoAutoRunRef.current = true;
+        }
+      } catch (err) {
+        setWorkerError(err instanceof Error ? err.message : 'Failed to load video');
       }
     },
-    [resetRun, sendBackgroundBuffer]
+    [resetRun, sendBackgroundBuffer, workerStatus, runAnalysisSequence]
   );
+
+  useEffect(() => {
+    if (workerStatus === 'ready' && pendingVideoAutoRunRef.current && sourceMode === 'slowmo-video') {
+      pendingVideoAutoRunRef.current = false;
+      void runAnalysisSequence('slowmo-video');
+    }
+  }, [workerStatus, sourceMode, runAnalysisSequence]);
 
   const renderScrubbedFrame = useCallback(async (idx: number) => {
     const list = samplesRef.current;
@@ -732,7 +801,13 @@ export const App: React.FC = () => {
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0B0C0E] text-[#E8EAED]">
-      <video ref={hiddenVideoRef} playsInline muted className="hidden" />
+      <video
+        ref={hiddenVideoRef}
+        playsInline
+        muted
+        preload="auto"
+        className="pointer-events-none fixed left-0 top-0 h-[2px] w-[2px] opacity-[0.001]"
+      />
 
       <TopInstrumentBar
         workerStatus={workerStatus}
