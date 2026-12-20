@@ -66,6 +66,10 @@ export interface CvFrameTelemetry {
 
 export interface TrackedSample {
   id: number;
+  /** Sequential analyzed frame index */
+  frameIndex: number;
+  /** Source video timestamp in seconds (or synthetic t) */
+  videoTimeSec: number;
   /** Physical flight time in seconds since launch */
   tSec: number;
   cxPx: number;
@@ -80,6 +84,13 @@ export interface TrackedSample {
   solidity: number;
   isHalfFlipCrossing: boolean;
   usedInCutoff: boolean;
+}
+
+export interface HudOverlayOptions {
+  showEllipse: boolean;
+  showParabola: boolean;
+  showCatchLine: boolean;
+  showHudReadout: boolean;
 }
 
 export interface ConfidenceBreakdown {
@@ -127,7 +138,10 @@ export interface KinematicsPrediction {
   predictedHalfTurnsN: number | null;
   predictedFace: CoinFace;
   confidence: ConfidenceBreakdown;
-  predictedArcPx: Array<{ x: number; y: number }>;
+  /** Solid fitted parabola points from t=0 to t_cutoff */
+  fittedCutoffArcPx: Array<{ x: number; y: number }>;
+  /** Dashed projected parabola points from t_cutoff to t_catch */
+  projectedArcPx: Array<{ x: number; y: number }>;
   predictedCatchPointPx: { x: number; y: number } | null;
 }
 

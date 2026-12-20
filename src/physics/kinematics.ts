@@ -276,7 +276,8 @@ export function createIdlePrediction(
     predictedHalfTurnsN: null,
     predictedFace: initialFace,
     confidence: emptyConfidence(captureFps),
-    predictedArcPx: [],
+    fittedCutoffArcPx: [],
+    projectedArcPx: [],
     predictedCatchPointPx: null,
   };
 }
@@ -364,7 +365,8 @@ export function computeKinematicsPrediction(
   let apexHeightMeters: number | null = null;
   let tCatchSec: number | null = null;
   let predictedCatchPointPx: { x: number; y: number } | null = null;
-  const predictedArcPx: Array<{ x: number; y: number }> = [];
+  const fittedCutoffArcPx: Array<{ x: number; y: number }> = [];
+  const projectedArcPx: Array<{ x: number; y: number }> = [];
 
   if (xFit) {
     vxMetersPerSec = xFit.slope * autoMetersPerPixel;
@@ -382,16 +384,28 @@ export function computeKinematicsPrediction(
     tCatchSec = solveCatchTime(quad.y0, quad.vyPx, quad.gPx, catchY);
     if (tCatchSec !== null) {
       cutoffTimeSec = tCatchSec * PREDICTION_CUTOFF_FRACTION;
-      const steps = 30;
-      for (let i = 0; i <= steps; i++) {
-        const t = (tCatchSec * i) / steps;
+      const cutoffSteps = 16;
+      for (let i = 0; i <= cutoffSteps; i++) {
+        const t = (cutoffTimeSec * i) / cutoffSteps;
         const py = quad.y0 + quad.vyPx * t + c2 * t * t;
         const px = xFit ? xFit.intercept + xFit.slope * t : cutoffSamples[cutoffSamples.length - 1].cxPx;
-        predictedArcPx.push({
+        fittedCutoffArcPx.push({
           x: Math.max(0, Math.min(frameWidth, px)),
           y: Math.max(0, Math.min(frameHeight, py)),
         });
       }
+
+      const projSteps = 22;
+      for (let i = 0; i <= projSteps; i++) {
+        const t = cutoffTimeSec + ((tCatchSec - cutoffTimeSec) * i) / projSteps;
+        const py = quad.y0 + quad.vyPx * t + c2 * t * t;
+        const px = xFit ? xFit.intercept + xFit.slope * t : cutoffSamples[cutoffSamples.length - 1].cxPx;
+        projectedArcPx.push({
+          x: Math.max(0, Math.min(frameWidth, px)),
+          y: Math.max(0, Math.min(frameHeight, py)),
+        });
+      }
+
       const catchX = xFit
         ? xFit.intercept + xFit.slope * tCatchSec
         : cutoffSamples[cutoffSamples.length - 1].cxPx;
@@ -554,7 +568,8 @@ export function computeKinematicsPrediction(
         halfTurnContinuous,
         distanceToHalfInt,
       },
-      predictedArcPx,
+      fittedCutoffArcPx,
+      projectedArcPx,
       predictedCatchPointPx,
     },
   };
@@ -562,6 +577,8 @@ export function computeKinematicsPrediction(
 
 export function createTrackedSample(
   id: number,
+  frameIndex: number,
+  videoTimeSec: number,
   tSec: number,
   detection: CoinDetection,
   metersPerPixel: number,
@@ -569,6 +586,8 @@ export function createTrackedSample(
 ): TrackedSample {
   return {
     id,
+    frameIndex,
+    videoTimeSec,
     tSec,
     cxPx: detection.cx,
     cyPx: detection.cy,

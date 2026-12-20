@@ -6,11 +6,10 @@
   html,
   body,
   #root {
-    min-height: 100%;
-  }
-
-  body {
-    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+    height: 100%;
+    background-color: #0B0C0E;
+    color: #E8EAED;
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
   }
 }
 
@@ -18,21 +17,29 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Custom subtle scrollbars for dark telemetry layout */
+.micro-label {
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  font-size: 11px;
+  line-height: 14px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #7C8494;
+}
+
+/* Precision hairline scrollbar */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #0f172a;
+  background: #0B0C0E;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #334155;
-  border-radius: 9999px;
+  background: #22262E;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #475569;
+  background: #353B47;
 }

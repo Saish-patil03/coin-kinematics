@@ -1,17 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  Coins,
-  Compass,
-  Gauge,
-  ShieldCheck,
-  Sparkles,
-  Timer,
-} from 'lucide-react';
-import { ControlSidebar } from './components/ControlSidebar';
-import { TelemetryCharts } from './components/TelemetryCharts';
-import { TrialHistoryPanel } from './components/TrialHistoryPanel';
-import { VisionViewport } from './components/VisionViewport';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { OpticalViewport } from './components/OpticalViewport';
+import { TelemetryInspector } from './components/TelemetryInspector';
+import { TopInstrumentBar } from './components/TopInstrumentBar';
 import {
   COIN_PRESETS,
   DEFAULT_CV_CONFIG,
@@ -27,6 +17,7 @@ import type {
   CalibrationState,
   CoinFace,
   CvFrameTelemetry,
+  HudOverlayOptions,
   InputSourceMode,
   KinematicsPrediction,
   OrbTemplateStatus,
@@ -34,9 +25,9 @@ import type {
   SyntheticConfig,
   TrackedSample,
   TrialRecord,
+  WorkerInitStatus,
   WorkerOutboundMessage,
 } from './types/kinematics';
-import type { WorkerInitStatus } from './types/kinematics';
 
 const CANVAS_WIDTH = 720;
 const CANVAS_HEIGHT = 540;
@@ -87,13 +78,20 @@ export const App: React.FC = () => {
   });
 
   const [synthConfig, setSynthConfig] = useState<SyntheticConfig>(DEFAULT_SYNTHETIC_CONFIG);
-  const [workerStatus, setWorkerStatus] = useState<WorkerInitStatus>('booting');
-  const [workerDetail, setWorkerDetail] = useState<string>('Initializing Web Worker...');
-  const [opencvVersion, setOpencvVersion] = useState<string | null>(null);
+  const [hudOptions, setHudOptions] = useState<HudOverlayOptions>({
+    showEllipse: true,
+    showParabola: true,
+    showCatchLine: true,
+    showHudReadout: true,
+  });
 
+  const [workerStatus, setWorkerStatus] = useState<WorkerInitStatus>('booting');
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
-  const [latestTelemetry, setLatestTelemetry] = useState<CvFrameTelemetry | null>(null);
+  const [isPlayingSlow, setIsPlayingSlow] = useState<boolean>(false);
+  const [lastCvProcessingMs, setLastCvProcessingMs] = useState<number | null>(null);
+
   const [samples, setSamples] = useState<TrackedSample[]>([]);
+  const [activeSampleIndex, setActiveSampleIndex] = useState<number>(-1);
   const [prediction, setPrediction] = useState<KinematicsPrediction>(() =>
     createIdlePrediction('HEADS', 240)
   );
@@ -108,7 +106,6 @@ export const App: React.FC = () => {
   const [trials, setTrials] = useState<TrialRecord[]>([]);
 
   const [videoLoadedName, setVideoLoadedName] = useState<string | null>(null);
-  const [videoDurationSec, setVideoDurationSec] = useState<number | null>(null);
 
   const sourceCanvasRef = useRef<HTMLCanvasElement>(null);
   const hiddenVideoRef = useRef<HTMLVideoElement>(null);
@@ -120,10 +117,12 @@ export const App: React.FC = () => {
   const pendingOrbResolveRef = useRef<((res: OrbVerificationResult) => void) | null>(null);
 
   const analysisRunIdRef = useRef<number>(0);
+  const slowPlayRunIdRef = useRef<number>(0);
   const stepFrameIndexRef = useRef<number>(0);
   const launchOffsetSecRef = useRef<number | null>(null);
   const samplesRef = useRef<TrackedSample[]>([]);
   const predictionRef = useRef<KinematicsPrediction>(prediction);
+
   const calibrationRef = useRef<CalibrationState>(calibration);
   calibrationRef.current = calibration;
 
@@ -136,6 +135,9 @@ export const App: React.FC = () => {
   const frameSizeRef = useRef(frameSize);
   frameSizeRef.current = frameSize;
 
+  const sourceModeRef = useRef<InputSourceMode>(sourceMode);
+  sourceModeRef.current = sourceMode;
+
   const simulatorRef = useRef<DeterministicCoinSimulator>(
     new DeterministicCoinSimulator(
       CANVAS_WIDTH,
@@ -146,7 +148,7 @@ export const App: React.FC = () => {
     )
   );
 
-  // Initialize dedicated OpenCV.js WASM Web Worker (src/workers/cvWorker.ts)
+  // Initialize OpenCV.js WASM Web Worker
   useEffect(() => {
     const worker = new Worker(new URL('./workers/cvWorker.ts', import.meta.url));
     workerRef.current = worker;
@@ -155,8 +157,6 @@ export const App: React.FC = () => {
       const msg = event.data;
       if (msg.type === 'STATUS') {
         setWorkerStatus(msg.status);
-        setWorkerDetail(msg.detail);
-        if (msg.opencvVersion) setOpencvVersion(msg.opencvVersion);
         return;
       }
       if (msg.type === 'TELEMETRY') {
@@ -178,7 +178,6 @@ export const App: React.FC = () => {
         return;
       }
       if (msg.type === 'ERROR') {
-        setWorkerDetail(msg.message);
         const reject = pendingTelemetryRejectRef.current;
         pendingTelemetryResolveRef.current = null;
         pendingTelemetryRejectRef.current = null;
@@ -186,15 +185,15 @@ export const App: React.FC = () => {
       }
     };
 
-    worker.onerror = (err) => {
+    worker.onerror = () => {
       setWorkerStatus('error');
-      setWorkerDetail(err.message || 'Web Worker error');
     };
 
     worker.postMessage({ type: 'INIT' });
 
     return () => {
       analysisRunIdRef.current++;
+      slowPlayRunIdRef.current++;
       worker.terminate();
       workerRef.current = null;
       if (videoUrlRef.current) {
@@ -247,7 +246,6 @@ export const App: React.FC = () => {
     simulatorRef.current.renderFrame(ctx, frame0);
   }, [sendBackgroundBuffer]);
 
-  // Seed clean Frame 0 synthetic background once OpenCV WASM becomes ready
   useEffect(() => {
     if (workerStatus === 'ready' && sourceMode === 'synthetic' && samplesRef.current.length === 0) {
       prepareSynthPreviewAndBg();
@@ -323,73 +321,88 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const ingestTelemetrySample = useCallback((tel: CvFrameTelemetry) => {
-    setLatestTelemetry(tel);
-    if (!tel.detection.found) return;
+  const ingestTelemetrySample = useCallback(
+    (tel: CvFrameTelemetry, frameIndex: number, videoTimeSec: number) => {
+      setLastCvProcessingMs(tel.processingMs);
+      if (!tel.detection.found) return;
 
-    const cal = calibrationRef.current;
-    const fSize = frameSizeRef.current;
-    const catchY = cal.catchPlaneNormalizedY * fSize.height;
+      const cal = calibrationRef.current;
+      const fSize = frameSizeRef.current;
+      const catchY = cal.catchPlaneNormalizedY * fSize.height;
 
-    const prevMaxMajor = samplesRef.current.reduce(
-      (m, s) => Math.max(m, s.majorAxisPx),
-      tel.detection.majorAxisPx
-    );
-    const estScale =
-      prevMaxMajor > 4 ? cal.coinDiameterMm / 1000 / prevMaxMajor : 0.00055;
+      const prevMaxMajor = samplesRef.current.reduce(
+        (m, s) => Math.max(m, s.majorAxisPx),
+        tel.detection.majorAxisPx
+      );
+      const estScale =
+        prevMaxMajor > 4 ? cal.coinDiameterMm / 1000 / prevMaxMajor : 0.00055;
 
-    if (launchOffsetSecRef.current === null) {
-      launchOffsetSecRef.current = tel.timestampSec;
-    }
-    const flightTSec = Math.max(0, tel.timestampSec - launchOffsetSecRef.current);
+      if (launchOffsetSecRef.current === null) {
+        launchOffsetSecRef.current = tel.timestampSec;
+      }
+      const flightTSec = Math.max(0, tel.timestampSec - launchOffsetSecRef.current);
 
-    const nextSample = createTrackedSample(
-      tel.frameId,
-      flightTSec,
-      tel.detection,
-      estScale,
-      catchY
-    );
+      const nextSample = createTrackedSample(
+        tel.frameId,
+        frameIndex,
+        videoTimeSec,
+        flightTSec,
+        tel.detection,
+        estScale,
+        catchY
+      );
 
-    const updated = [...samplesRef.current, nextSample];
-    const {
-      prediction: nextPred,
-      crossingIndices,
-      cutoffIndices,
-    } = computeKinematicsPrediction(updated, cal, fSize.width, fSize.height);
+      const updated = [...samplesRef.current, nextSample];
+      const {
+        prediction: nextPred,
+        crossingIndices,
+        cutoffIndices,
+      } = computeKinematicsPrediction(updated, cal, fSize.width, fSize.height);
 
-    const annotated = updated.map((s) => ({
-      ...s,
-      isHalfFlipCrossing: crossingIndices.has(s.id),
-      usedInCutoff: cutoffIndices.has(s.id),
-    }));
+      const annotated = updated.map((s) => ({
+        ...s,
+        isHalfFlipCrossing: crossingIndices.has(s.id),
+        usedInCutoff: cutoffIndices.has(s.id),
+      }));
 
-    samplesRef.current = annotated;
-    predictionRef.current = nextPred;
-    setSamples(annotated);
-    setPrediction(nextPred);
-  }, []);
+      samplesRef.current = annotated;
+      predictionRef.current = nextPred;
+      setSamples(annotated);
+      setActiveSampleIndex(annotated.length - 1);
+      setPrediction(nextPred);
+    },
+    []
+  );
 
-  const resetTracking = useCallback(() => {
-    analysisRunIdRef.current++;
-    stepFrameIndexRef.current = 0;
-    launchOffsetSecRef.current = null;
-    setIsAnalyzing(false);
-    setOrbResult(null);
-    samplesRef.current = [];
-    setSamples([]);
-    const idle = createIdlePrediction(
-      calibrationRef.current.initialFace,
-      calibrationRef.current.captureFps
-    );
-    predictionRef.current = idle;
-    setPrediction(idle);
-    setLatestTelemetry(null);
+  const resetRun = useCallback(
+    (targetMode?: InputSourceMode) => {
+      const mode = targetMode ?? sourceModeRef.current;
+      analysisRunIdRef.current++;
+      slowPlayRunIdRef.current++;
+      stepFrameIndexRef.current = 0;
+      launchOffsetSecRef.current = null;
+      setIsAnalyzing(false);
+      setIsPlayingSlow(false);
+      setOrbResult(null);
+      setLastCvProcessingMs(null);
+      samplesRef.current = [];
+      setSamples([]);
+      setActiveSampleIndex(-1);
 
-    if (sourceMode === 'synthetic') {
-      prepareSynthPreviewAndBg();
-    }
-  }, [sourceMode, prepareSynthPreviewAndBg]);
+      const idle = createIdlePrediction(
+        calibrationRef.current.initialFace,
+        calibrationRef.current.captureFps
+      );
+      predictionRef.current = idle;
+      setPrediction(idle);
+
+      if (mode === 'synthetic') {
+        setFrameSize({ width: CANVAS_WIDTH, height: CANVAS_HEIGHT });
+        prepareSynthPreviewAndBg();
+      }
+    },
+    [prepareSynthPreviewAndBg]
+  );
 
   const logCompletedTrial = useCallback(
     (actualFace: CoinFace | null, orbVerdict: OrbVerificationResult | null) => {
@@ -400,7 +413,7 @@ export const App: React.FC = () => {
       const record: TrialRecord = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         createdAt: new Date().toISOString(),
-        sourceMode,
+        sourceMode: sourceModeRef.current,
         captureFps: cal.captureFps,
         coinLabel: preset ? preset.label : `${cal.coinDiameterMm}mm`,
         initialFace: cal.initialFace,
@@ -414,131 +427,112 @@ export const App: React.FC = () => {
       };
       setTrials((prev) => [record, ...prev].slice(0, 30));
     },
-    [sourceMode]
+    []
   );
 
-  // Controlled sequential step execution (NO uncapped requestAnimationFrame)
-  const executeSingleStep = useCallback(async (): Promise<{ done: boolean; trueFace: CoinFace | null }> => {
-    const canvas = sourceCanvasRef.current;
-    if (!canvas) return { done: true, trueFace: null };
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return { done: true, trueFace: null };
+  const executeStepForMode = useCallback(
+    async (mode: InputSourceMode): Promise<{ done: boolean; trueFace: CoinFace | null }> => {
+      const canvas = sourceCanvasRef.current;
+      if (!canvas) return { done: true, trueFace: null };
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return { done: true, trueFace: null };
 
-    const cal = calibrationRef.current;
+      const cal = calibrationRef.current;
 
-    if (sourceMode === 'synthetic') {
-      const idx = stepFrameIndexRef.current;
-      const state = simulatorRef.current.evaluateFrame(idx, cal.captureFps);
-      simulatorRef.current.renderFrame(ctx, state);
-      const tel = await processCanvasFrameInWorker(idx + 1, state.tSec);
-      ingestTelemetrySample(tel);
-      stepFrameIndexRef.current = idx + 1;
+      if (mode === 'synthetic') {
+        const idx = stepFrameIndexRef.current;
+        const state = simulatorRef.current.evaluateFrame(idx, cal.captureFps);
+        simulatorRef.current.renderFrame(ctx, state);
+        const tel = await processCanvasFrameInWorker(idx + 1, state.tSec);
+        ingestTelemetrySample(tel, idx, state.tSec);
+        stepFrameIndexRef.current = idx + 1;
+        return {
+          done: state.finished,
+          trueFace: state.finished ? state.trueFace : null,
+        };
+      }
+
+      const video = hiddenVideoRef.current;
+      const duration = video?.duration;
+      if (!video || !duration || !Number.isFinite(duration)) return { done: true, trueFace: null };
+
+      const idx = stepFrameIndexRef.current + 1;
+      const videoDt = cal.videoTiming === 'slowmo-30fps' ? 1 / 30 : 1 / cal.captureFps;
+      const targetVideoSec = idx * videoDt;
+      if (targetVideoSec > duration) {
+        return { done: true, trueFace: null };
+      }
+
+      await seekVideoTo(video, targetVideoSec);
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      const physicalTimeSec = idx / cal.captureFps;
+      const tel = await processCanvasFrameInWorker(idx, physicalTimeSec);
+      ingestTelemetrySample(tel, idx, targetVideoSec);
+      stepFrameIndexRef.current = idx;
+
       return {
-        done: state.finished,
-        trueFace: state.finished ? state.trueFace : null,
+        done: targetVideoSec + videoDt > duration,
+        trueFace: null,
       };
-    }
+    },
+    [processCanvasFrameInWorker, ingestTelemetrySample]
+  );
 
-    const video = hiddenVideoRef.current;
-    if (!video || !videoDurationSec) return { done: true, trueFace: null };
+  const runAnalysisSequence = useCallback(
+    async (mode: InputSourceMode) => {
+      if (workerStatus !== 'ready' || isAnalyzing) return;
+      setSourceMode(mode);
+      sourceModeRef.current = mode;
+      resetRun(mode);
 
-    const idx = stepFrameIndexRef.current + 1;
-    const videoDt = cal.videoTiming === 'slowmo-30fps' ? 1 / 30 : 1 / cal.captureFps;
-    const targetVideoSec = idx * videoDt;
-    if (targetVideoSec > videoDurationSec) {
-      return { done: true, trueFace: null };
-    }
+      const runId = ++analysisRunIdRef.current;
+      setIsAnalyzing(true);
 
-    await seekVideoTo(video, targetVideoSec);
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      try {
+        let finished = false;
+        let trueFace: CoinFace | null = null;
 
-    const physicalTimeSec = idx / cal.captureFps;
-    const tel = await processCanvasFrameInWorker(idx, physicalTimeSec);
-    ingestTelemetrySample(tel);
-    stepFrameIndexRef.current = idx;
+        while (!finished && analysisRunIdRef.current === runId) {
+          const res = await executeStepForMode(mode);
+          finished = res.done;
+          if (res.trueFace) trueFace = res.trueFace;
+          if (!finished) {
+            await sleep(synthConfigRef.current.stepDelayMs);
+          }
+        }
 
-    return {
-      done: targetVideoSec + videoDt > videoDurationSec,
-      trueFace: null,
-    };
-  }, [sourceMode, videoDurationSec, processCanvasFrameInWorker, ingestTelemetrySample]);
-
-  const handleRunAnalysis = useCallback(async () => {
-    if (workerStatus !== 'ready' || isAnalyzing) return;
-
-    resetTracking();
-    const runId = ++analysisRunIdRef.current;
-    setIsAnalyzing(true);
-
-    try {
-      let finished = false;
-      let trueFace: CoinFace | null = null;
-
-      while (!finished && analysisRunIdRef.current === runId) {
-        const res = await executeSingleStep();
-        finished = res.done;
-        if (res.trueFace) trueFace = res.trueFace;
-        if (!finished) {
-          await sleep(synthConfigRef.current.stepDelayMs);
+        if (analysisRunIdRef.current === runId) {
+          const orbVerdict = await verifyCurrentFrameWithOrb();
+          const finalActual =
+            trueFace ??
+            (orbVerdict && orbVerdict.matchedFace !== 'INCONCLUSIVE'
+              ? orbVerdict.matchedFace
+              : null);
+          logCompletedTrial(finalActual, orbVerdict);
+        }
+      } finally {
+        if (analysisRunIdRef.current === runId) {
+          setIsAnalyzing(false);
         }
       }
-
-      if (analysisRunIdRef.current === runId) {
-        const orbVerdict = await verifyCurrentFrameWithOrb();
-        const finalActual =
-          trueFace ?? (orbVerdict && orbVerdict.matchedFace !== 'INCONCLUSIVE' ? orbVerdict.matchedFace : null);
-        logCompletedTrial(finalActual, orbVerdict);
-      }
-    } catch (err) {
-      setWorkerDetail(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (analysisRunIdRef.current === runId) {
-        setIsAnalyzing(false);
-      }
-    }
-  }, [
-    workerStatus,
-    isAnalyzing,
-    resetTracking,
-    executeSingleStep,
-    verifyCurrentFrameWithOrb,
-    logCompletedTrial,
-  ]);
-
-  const handleStepOneFrame = useCallback(async () => {
-    if (workerStatus !== 'ready' || isAnalyzing) return;
-    setIsAnalyzing(true);
-    try {
-      const res = await executeSingleStep();
-      if (res.done) {
-        const orbVerdict = await verifyCurrentFrameWithOrb();
-        logCompletedTrial(res.trueFace, orbVerdict);
-      }
-    } finally {
-      setIsAnalyzing(false);
-    }
-  }, [workerStatus, isAnalyzing, executeSingleStep, verifyCurrentFrameWithOrb, logCompletedTrial]);
-
-  const handleCaptureVideoFrame0Bg = useCallback(async () => {
-    const video = hiddenVideoRef.current;
-    const canvas = sourceCanvasRef.current;
-    if (!video || !canvas) return;
-    await seekVideoTo(video, 0);
-    const vw = video.videoWidth || 720;
-    const vh = video.videoHeight || 540;
-    setFrameSize({ width: vw, height: vh });
-    canvas.width = vw;
-    canvas.height = vh;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return;
-    ctx.drawImage(video, 0, 0, vw, vh);
-    const bgImg = ctx.getImageData(0, 0, vw, vh);
-    sendBackgroundBuffer(bgImg);
-  }, [sendBackgroundBuffer]);
+    },
+    [
+      workerStatus,
+      isAnalyzing,
+      resetRun,
+      executeStepForMode,
+      verifyCurrentFrameWithOrb,
+      logCompletedTrial,
+    ]
+  );
 
   const handleUploadVideo = useCallback(
     async (file: File) => {
-      resetTracking();
+      setSourceMode('slowmo-video');
+      sourceModeRef.current = 'slowmo-video';
+      resetRun('slowmo-video');
+
       if (videoUrlRef.current) {
         URL.revokeObjectURL(videoUrlRef.current);
       }
@@ -565,36 +559,82 @@ export const App: React.FC = () => {
         video.load();
       });
 
-      setVideoDurationSec(Number.isFinite(video.duration) ? video.duration : null);
-      await handleCaptureVideoFrame0Bg();
+      await seekVideoTo(video, 0);
+
+      const vw = video.videoWidth || CANVAS_WIDTH;
+      const vh = video.videoHeight || CANVAS_HEIGHT;
+      setFrameSize({ width: vw, height: vh });
+      const canvas = sourceCanvasRef.current;
+      if (canvas) {
+        canvas.width = vw;
+        canvas.height = vh;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (ctx) {
+          ctx.drawImage(video, 0, 0, vw, vh);
+          sendBackgroundBuffer(ctx.getImageData(0, 0, vw, vh));
+        }
+      }
     },
-    [resetTracking, handleCaptureVideoFrame0Bg]
+    [resetRun, sendBackgroundBuffer]
   );
 
-  const handleSelectSourceMode = useCallback(
-    (mode: InputSourceMode) => {
-      analysisRunIdRef.current++;
-      stepFrameIndexRef.current = 0;
-      launchOffsetSecRef.current = null;
-      setIsAnalyzing(false);
-      setSourceMode(mode);
-      workerRef.current?.postMessage({ type: 'CLEAR_BACKGROUND' });
-      if (mode === 'synthetic') {
-        setFrameSize({ width: CANVAS_WIDTH, height: CANVAS_HEIGHT });
-      }
-      samplesRef.current = [];
-      setSamples([]);
-      const idle = createIdlePrediction(
-        calibrationRef.current.initialFace,
+  const renderScrubbedFrame = useCallback(async (idx: number) => {
+    const list = samplesRef.current;
+    if (idx < 0 || idx >= list.length) return;
+    const sample = list[idx];
+    setActiveSampleIndex(idx);
+
+    const canvas = sourceCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+
+    if (sourceModeRef.current === 'synthetic') {
+      const state = simulatorRef.current.evaluateFrame(
+        sample.frameIndex,
         calibrationRef.current.captureFps
       );
-      predictionRef.current = idle;
-      setPrediction(idle);
-      setLatestTelemetry(null);
-      setOrbResult(null);
-    },
-    []
-  );
+      simulatorRef.current.renderFrame(ctx, state);
+      return;
+    }
+
+    const video = hiddenVideoRef.current;
+    if (video && video.readyState >= 2) {
+      await seekVideoTo(video, sample.videoTimeSec);
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    }
+  }, []);
+
+  const handleToggleSlowPlay = useCallback(async () => {
+    if (isPlayingSlow) {
+      slowPlayRunIdRef.current++;
+      setIsPlayingSlow(false);
+      return;
+    }
+    const list = samplesRef.current;
+    if (list.length < 2 || isAnalyzing) return;
+
+    const playId = ++slowPlayRunIdRef.current;
+    setIsPlayingSlow(true);
+
+    let cursor =
+      activeSampleIndex >= list.length - 1 || activeSampleIndex < 0 ? 0 : activeSampleIndex;
+    const delayMs = Math.max(40, Math.round(1000 / (calibrationRef.current.captureFps * 0.1)));
+
+    try {
+      while (cursor < samplesRef.current.length && slowPlayRunIdRef.current === playId) {
+        await renderScrubbedFrame(cursor);
+        cursor++;
+        if (cursor < samplesRef.current.length && slowPlayRunIdRef.current === playId) {
+          await sleep(delayMs);
+        }
+      }
+    } finally {
+      if (slowPlayRunIdRef.current === playId) {
+        setIsPlayingSlow(false);
+      }
+    }
+  }, [isPlayingSlow, isAnalyzing, activeSampleIndex, renderScrubbedFrame]);
 
   const handleLoadSyntheticOrbTemplates = useCallback(() => {
     const worker = workerRef.current;
@@ -622,10 +662,13 @@ export const App: React.FC = () => {
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return;
 
-      const det = latestTelemetry?.detection;
-      const size = det?.found ? Math.max(48, Math.round(det.majorAxisPx * 1.35)) : 128;
-      const cx = det?.found ? det.cx : canvas.width * 0.5;
-      const cy = det?.found ? det.cy : canvas.height * 0.5;
+      const active =
+        activeSampleIndex >= 0 && activeSampleIndex < samplesRef.current.length
+          ? samplesRef.current[activeSampleIndex]
+          : null;
+      const size = active ? Math.max(48, Math.round(active.majorAxisPx * 1.35)) : 128;
+      const cx = active ? active.cxPx : canvas.width * 0.5;
+      const cy = active ? active.cyPx : canvas.height * 0.5;
       const x0 = Math.max(0, Math.min(canvas.width - size, Math.round(cx - size * 0.5)));
       const y0 = Math.max(0, Math.min(canvas.height - size, Math.round(cy - size * 0.5)));
 
@@ -641,7 +684,7 @@ export const App: React.FC = () => {
         [img.data.buffer]
       );
     },
-    [workerStatus, latestTelemetry]
+    [workerStatus, activeSampleIndex]
   );
 
   const handleUploadOrbTemplate = useCallback(
@@ -676,222 +719,102 @@ export const App: React.FC = () => {
     [workerStatus]
   );
 
-  const telemetryCards = useMemo(
-    () => [
-      {
-        label: 'Angular Spin ω',
-        value: prediction.flipHz !== null ? `${prediction.flipHz.toFixed(2)} Hz` : '—',
-        sub:
-          prediction.omegaRadPerSec !== null
-            ? `${prediction.omegaRadPerSec.toFixed(1)} rad/s`
-            : 'Needs ≥2 edge crossings',
-        icon: Compass,
-        accent: 'text-cyan-300',
-      },
-      {
-        label: 'Launch Speed v₀',
-        value:
-          prediction.vyMetersPerSec !== null
-            ? `${prediction.vyMetersPerSec.toFixed(2)} m/s`
-            : '—',
-        sub:
-          prediction.gEffMetersPerSec2 !== null
-            ? `g_eff: ${prediction.gEffMetersPerSec2.toFixed(2)} m/s²`
-            : '35% cutoff fit',
-        icon: Gauge,
-        accent: 'text-emerald-300',
-      },
-      {
-        label: 'Solved Catch Time',
-        value:
-          prediction.tCatchSec !== null
-            ? `${(prediction.tCatchSec * 1000).toFixed(0)} ms`
-            : '—',
-        sub:
-          prediction.cutoffTimeSec !== null
-            ? `35% window: ${(prediction.cutoffTimeSec * 1000).toFixed(0)} ms`
-            : 'Predicting from early arc',
-        icon: Timer,
-        accent: 'text-amber-300',
-      },
-      {
-        label: 'Half-Turns N',
-        value:
-          prediction.predictedHalfTurnsN !== null
-            ? `${prediction.predictedHalfTurnsN}`
-            : '—',
-        sub:
-          prediction.predictedHalfTurnsN !== null
-            ? Math.abs(prediction.predictedHalfTurnsN) % 2 === 0
-              ? 'Even -> SAME as start'
-              : 'Odd -> OPPOSITE face'
-            : `Min r(t): ${prediction.minAspectRatio !== null ? prediction.minAspectRatio.toFixed(2) : '—'}`,
-        icon: Sparkles,
-        accent: 'text-violet-300',
-      },
-    ],
-    [prediction]
-  );
-
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0B0C0E] text-[#E8EAED]">
       <video ref={hiddenVideoRef} playsInline muted className="hidden" />
 
-      <header className="border-b border-slate-800/80 bg-slate-950/90 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-cyan-500/40 bg-cyan-500/15 text-cyan-300">
-              <Coins className="h-5 w-5" />
-            </div>
-            <div>
-              <h1 className="text-base font-bold tracking-tight text-slate-100">
-                coin-kinematics
-              </h1>
-              <p className="text-xs text-slate-400">
-                Diaconis-Keller 35%-Cutoff OpenCV.js WASM Predictor &amp; ORB Verifier
-              </p>
-            </div>
-          </div>
+      <TopInstrumentBar
+        workerStatus={workerStatus}
+        isAnalyzing={isAnalyzing}
+        isPlayingSlow={isPlayingSlow}
+        calibration={calibration}
+        onUpdateCalibration={(patch) =>
+          setCalibration((prev) => ({ ...prev, ...patch }))
+        }
+        onUploadVideo={(file) => {
+          void handleUploadVideo(file);
+        }}
+        onRunSyntheticTest={() => {
+          void runAnalysisSequence('synthetic');
+        }}
+        onStopAnalysis={() => {
+          analysisRunIdRef.current++;
+          setIsAnalyzing(false);
+        }}
+        onSyncInitialFace={(face) =>
+          setSynthConfig((prev) => ({ ...prev, initialFace: face }))
+        }
+      />
 
-          <div className="flex items-center gap-2 text-xs font-mono">
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-800 bg-slate-900 px-3 py-1 text-slate-300">
-              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-              On-Demand Worker • Zero Idle Loop
-            </span>
-          </div>
-        </div>
-      </header>
+      <main className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[68fr_32fr]">
+        <OpticalViewport
+          sourceCanvasRef={sourceCanvasRef}
+          frameWidth={frameSize.width}
+          frameHeight={frameSize.height}
+          sourceMode={sourceMode}
+          samples={samples}
+          activeSampleIndex={activeSampleIndex}
+          prediction={prediction}
+          calibration={calibration}
+          synthConfig={synthConfig}
+          hudOptions={hudOptions}
+          lastCvProcessingMs={lastCvProcessingMs}
+          isAnalyzing={isAnalyzing}
+          isPlayingSlow={isPlayingSlow}
+          videoLoadedName={videoLoadedName}
+          onToggleHudOption={(key) =>
+            setHudOptions((prev) => ({ ...prev, [key]: !prev[key] }))
+          }
+          onChangeCatchPlane={(normalizedY) =>
+            setCalibration((prev) => ({ ...prev, catchPlaneNormalizedY: normalizedY }))
+          }
+          onUpdateSynthConfig={(patch) =>
+            setSynthConfig((prev) => ({ ...prev, ...patch }))
+          }
+          onUpdateCalibration={(patch) =>
+            setCalibration((prev) => ({ ...prev, ...patch }))
+          }
+          onScrubIndex={(idx) => {
+            slowPlayRunIdRef.current++;
+            setIsPlayingSlow(false);
+            void renderScrubbedFrame(idx);
+          }}
+          onToggleSlowPlay={() => {
+            void handleToggleSlowPlay();
+          }}
+          onStepOrAnalyzeVideo={() => {
+            void runAnalysisSequence('slowmo-video');
+          }}
+          onResetRun={() => resetRun()}
+        />
 
-      <main className="mx-auto grid max-w-7xl grid-cols-1 gap-4 px-4 py-4 lg:grid-cols-12">
-        <div className="lg:col-span-4 xl:col-span-3">
-          <ControlSidebar
-            sourceMode={sourceMode}
-            onSelectSourceMode={handleSelectSourceMode}
-            calibration={calibration}
-            onUpdateCalibration={(patch) =>
-              setCalibration((prev) => ({ ...prev, ...patch }))
-            }
-            synthConfig={synthConfig}
-            onUpdateSynthConfig={(patch) =>
-              setSynthConfig((prev) => ({ ...prev, ...patch }))
-            }
-            isAnalyzing={isAnalyzing}
-            onRunAnalysis={handleRunAnalysis}
-            onStepOneFrame={handleStepOneFrame}
-            onStopAndReset={resetTracking}
-            onUploadVideo={handleUploadVideo}
-            videoLoadedName={videoLoadedName}
-            videoDurationSec={videoDurationSec}
-            onCaptureFrame0Background={handleCaptureVideoFrame0Bg}
-            orbStatus={orbStatus}
-            orbResult={orbResult}
-            onUploadOrbTemplate={handleUploadOrbTemplate}
-            onCaptureCurrentOrbTemplate={handleCaptureCurrentOrbTemplate}
-            onLoadSyntheticOrbTemplates={handleLoadSyntheticOrbTemplates}
-            onVerifyLandedOrb={() => {
-              void verifyCurrentFrameWithOrb();
-            }}
-            onClearOrbTemplates={() => {
-              setOrbResult(null);
-              workerRef.current?.postMessage({ type: 'CLEAR_ORB_TEMPLATES' });
-            }}
-          />
-        </div>
-
-        <div className="flex flex-col gap-4 lg:col-span-8 xl:col-span-9">
-          {/* Mid-Air Prediction Hero */}
-          <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 shadow-lg">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <p className="font-mono text-[11px] uppercase tracking-wider text-slate-400">
-                  First-35% Flight Deterministic Outcome Prediction
-                </p>
-                <div className="mt-1 flex flex-wrap items-baseline gap-2.5">
-                  <span
-                    className={`text-2xl font-extrabold tracking-tight ${
-                      prediction.predictedFace === 'HEADS'
-                        ? 'text-amber-300'
-                        : 'text-slate-100'
-                    }`}
-                  >
-                    {prediction.predictedFace}
-                  </span>
-                  <span className="font-mono text-sm font-semibold text-cyan-300 tabular-nums">
-                    {prediction.confidence.totalScore}% Physics Confidence
-                  </span>
-                  <span className="font-mono text-xs text-slate-400 tabular-nums">
-                    ({prediction.cutoffSampleCount} cutoff / {prediction.totalSampleCount} total frames)
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex flex-col items-end gap-1 font-mono text-xs">
-                {prediction.wobbleFlag && (
-                  <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/50 bg-amber-500/20 px-2 py-0.5 text-amber-200">
-                    <AlertTriangle className="h-3.5 w-3.5" />
-                    Diaconis Non-Flip Wobble (r &ge; 0.35)
-                  </span>
-                )}
-                {prediction.confidence.lowNyquistWarning && prediction.totalSampleCount > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-rose-200">
-                    <AlertTriangle className="h-3.5 w-3.5" />
-                    Low Nyquist Margin (&lt; 6x)
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div className="mt-3.5 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-              {telemetryCards.map(({ label, value, sub, icon: Icon, accent }) => (
-                <div
-                  key={label}
-                  className="rounded-lg border border-slate-800/90 bg-slate-950/75 p-2.5"
-                >
-                  <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
-                    <Icon className={`h-3.5 w-3.5 ${accent}`} />
-                    <span>{label}</span>
-                  </div>
-                  <div className={`mt-1 font-mono text-base font-bold tabular-nums ${accent}`}>
-                    {value}
-                  </div>
-                  <div className="mt-0.5 font-mono text-[10.5px] text-slate-500 tabular-nums">
-                    {sub}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          <VisionViewport
-            sourceCanvasRef={sourceCanvasRef}
-            frameWidth={frameSize.width}
-            frameHeight={frameSize.height}
-            workerStatus={workerStatus}
-            workerDetail={workerDetail}
-            opencvVersion={opencvVersion}
-            isAnalyzing={isAnalyzing}
-            latestTelemetry={latestTelemetry}
-            samples={samples}
-            prediction={prediction}
-            calibration={calibration}
-            cvConfig={DEFAULT_CV_CONFIG}
-            onChangeCatchPlane={(normalizedY) =>
-              setCalibration((prev) => ({ ...prev, catchPlaneNormalizedY: normalizedY }))
-            }
-          />
-
-          <TelemetryCharts samples={samples} prediction={prediction} />
-
-          <TrialHistoryPanel
-            trials={trials}
-            onSetActualFace={(id, face) =>
-              setTrials((prev) =>
-                prev.map((t) => (t.id === id ? { ...t, actualFace: face } : t))
-              )
-            }
-            onClearHistory={() => setTrials([])}
-          />
-        </div>
+        <TelemetryInspector
+          sourceMode={sourceMode}
+          samples={samples}
+          activeSampleIndex={activeSampleIndex}
+          prediction={prediction}
+          orbStatus={orbStatus}
+          orbResult={orbResult}
+          trials={trials}
+          onUploadOrbTemplate={handleUploadOrbTemplate}
+          onCaptureCurrentOrbTemplate={handleCaptureCurrentOrbTemplate}
+          onLoadSyntheticOrbTemplates={handleLoadSyntheticOrbTemplates}
+          onVerifyLandedOrb={() => {
+            void verifyCurrentFrameWithOrb();
+          }}
+          onClearOrbTemplates={() => {
+            setOrbResult(null);
+            workerRef.current?.postMessage({ type: 'CLEAR_ORB_TEMPLATES' });
+          }}
+          onMarkActualOutcome={(face) => {
+            setTrials((prev) => {
+              if (prev.length === 0) return prev;
+              const [first, ...rest] = prev;
+              return [{ ...first, actualFace: face }, ...rest];
+            });
+          }}
+          onClearTrials={() => setTrials([])}
+        />
       </main>
     </div>
   );
