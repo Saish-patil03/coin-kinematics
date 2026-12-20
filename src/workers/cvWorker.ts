@@ -150,7 +150,7 @@ const OPENCV_CDN_URLS = [
 ];
 
 let cv: OpenCvRuntime | null = null;
-let initPromise: Promise<OpenCvRuntime> | null = null;
+let initPromise: Promise<{ runtime: OpenCvRuntime }> | null = null;
 
 // Static Frame 0 background grayscale image
 let backgroundGray: CvMat | null = null;
@@ -192,26 +192,26 @@ function isRuntimeReady(candidate: unknown): candidate is OpenCvRuntime {
   return typeof obj.Mat === 'function' && typeof obj.cvtColor === 'function';
 }
 
-async function initOpenCvWasm(): Promise<OpenCvRuntime> {
-  if (cv) return cv;
+async function initOpenCvWasm(): Promise<{ runtime: OpenCvRuntime }> {
+  if (cv) return { runtime: cv };
   if (initPromise) return initPromise;
 
-  initPromise = (async (): Promise<OpenCvRuntime> => {
+  initPromise = (async (): Promise<{ runtime: OpenCvRuntime }> => {
     postStatus({
       status: 'loading-wasm',
       detail: 'Loading OpenCV.js WASM in dedicated worker...',
     });
 
-    let resolveCallbackReady: ((runtime: OpenCvRuntime) => void) | null = null;
-    const callbackReadyPromise = new Promise<OpenCvRuntime>((resolve) => {
+    let resolveCallbackReady: ((wrapped: { runtime: OpenCvRuntime }) => void) | null = null;
+    const callbackReadyPromise = new Promise<{ runtime: OpenCvRuntime }>((resolve) => {
       resolveCallbackReady = resolve;
     });
 
     const notifyRuntimeReady = () => {
       if (isRuntimeReady(workerSelf.cv)) {
-        resolveCallbackReady?.(workerSelf.cv);
+        resolveCallbackReady?.({ runtime: workerSelf.cv });
       } else if (isRuntimeReady(workerSelf.Module)) {
-        resolveCallbackReady?.(workerSelf.Module);
+        resolveCallbackReady?.({ runtime: workerSelf.Module });
       }
     };
 
@@ -240,13 +240,11 @@ async function initOpenCvWasm(): Promise<OpenCvRuntime> {
     const exportedCv = workerSelf.cv as unknown;
     let runtime: OpenCvRuntime;
 
-    if (
-      exportedCv instanceof Promise ||
-      (exportedCv !== null &&
-        (typeof exportedCv === 'object' || typeof exportedCv === 'function') &&
-        typeof (exportedCv as { then?: unknown }).then === 'function')
-    ) {
-      const awaited = await (exportedCv as Promise<OpenCvRuntime>);
+    // Only await genuine Promises (or factory functions returning Promises).
+    // Note: Emscripten Module defines a legacy `.then(cb)` hook that passes `Module`
+    // back to `cb`, so awaiting it directly causes an infinite thenable unwrap loop.
+    if (exportedCv instanceof Promise) {
+      const awaited = await exportedCv;
       if (!isRuntimeReady(awaited)) {
         throw new Error('OpenCV Promise resolved without a valid cv.Mat runtime');
       }
@@ -255,15 +253,22 @@ async function initOpenCvWasm(): Promise<OpenCvRuntime> {
       runtime = exportedCv;
     } else {
       if (exportedCv && typeof exportedCv === 'object') {
-        const cvObj = exportedCv as OpenCvRuntime;
+        const cvObj = exportedCv as OpenCvRuntime & { then?: (cb: () => void) => void };
         const prevHook = cvObj.onRuntimeInitialized;
         cvObj.onRuntimeInitialized = () => {
           prevHook?.();
           notifyRuntimeReady();
         };
+        if (typeof cvObj.then === 'function') {
+          try {
+            cvObj.then(() => notifyRuntimeReady());
+          } catch {
+            // Fall back to onRuntimeInitialized and polling
+          }
+        }
       }
 
-      runtime = await new Promise<OpenCvRuntime>((resolve, reject) => {
+      const wrapped = await new Promise<{ runtime: OpenCvRuntime }>((resolve, reject) => {
         let settled = false;
         const pollHandle = setInterval(() => {
           notifyRuntimeReady();
@@ -275,14 +280,15 @@ async function initOpenCvWasm(): Promise<OpenCvRuntime> {
           reject(new Error('Timed out waiting for OpenCV WASM onRuntimeInitialized'));
         }, 30000);
 
-        callbackReadyPromise.then((readyRuntime) => {
+        callbackReadyPromise.then((readyWrapped) => {
           if (settled) return;
           settled = true;
           clearInterval(pollHandle);
           clearTimeout(timeoutHandle);
-          resolve(readyRuntime);
+          resolve(readyWrapped);
         });
       });
+      runtime = wrapped.runtime;
     }
 
     cv = runtime;
@@ -292,7 +298,7 @@ async function initOpenCvWasm(): Promise<OpenCvRuntime> {
       detail: `OpenCV ${version} WASM ready in worker`,
       opencvVersion: version,
     });
-    return runtime;
+    return { runtime };
   })().catch((err: unknown) => {
     initPromise = null;
     const message = err instanceof Error ? err.message : String(err);
@@ -695,7 +701,7 @@ function handleVerifyLandedOrb(
 
     let targetMat = fullGray;
     if (msg.cropHint) {
-      const pad = Math.max(24, Math.round(msg.cropHint.radiusPx * 1.45));
+      const pad = Math.max(48, Math.round(msg.cropHint.radiusPx * 1.8));
       const x0 = Math.max(0, Math.round(msg.cropHint.cx - pad));
       const y0 = Math.max(0, Math.round(msg.cropHint.cy - pad));
       const w = Math.max(16, Math.min(msg.width - x0, pad * 2));

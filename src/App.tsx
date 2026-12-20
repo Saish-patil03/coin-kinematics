@@ -677,7 +677,7 @@ export const App: React.FC = () => {
         activeSampleIndex >= 0 && activeSampleIndex < samplesRef.current.length
           ? samplesRef.current[activeSampleIndex]
           : null;
-      const size = active ? Math.max(48, Math.round(active.majorAxisPx * 1.35)) : 128;
+      const size = active ? Math.max(96, Math.round(active.majorAxisPx * 1.8)) : 128;
       const cx = active ? active.cxPx : canvas.width * 0.5;
       const cy = active ? active.cyPx : canvas.height * 0.5;
       const x0 = Math.max(0, Math.min(canvas.width - size, Math.round(cx - size * 0.5)));
