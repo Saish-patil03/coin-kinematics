@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { Activity, Cpu, Crosshair, AlertTriangle } from 'lucide-react';
+import { Activity, AlertTriangle, Cpu, Crosshair } from 'lucide-react';
 import type {
   CalibrationState,
   CvFrameTelemetry,
@@ -16,12 +16,12 @@ interface VisionViewportProps {
   workerStatus: WorkerInitStatus;
   workerDetail: string;
   opencvVersion: string | null;
+  isAnalyzing: boolean;
   latestTelemetry: CvFrameTelemetry | null;
   samples: TrackedSample[];
   prediction: KinematicsPrediction;
   calibration: CalibrationState;
   cvConfig: CvPipelineConfig;
-  lastCalibrationCircle: { cx: number; cy: number; diameterPx: number } | null;
   onChangeCatchPlane: (normalizedY: number) => void;
 }
 
@@ -32,12 +32,12 @@ export const VisionViewport: React.FC<VisionViewportProps> = ({
   workerStatus,
   workerDetail,
   opencvVersion,
+  isAnalyzing,
   latestTelemetry,
   samples,
   prediction,
   calibration,
   cvConfig,
-  lastCalibrationCircle,
   onChangeCatchPlane,
 }) => {
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -55,28 +55,28 @@ export const VisionViewport: React.FC<VisionViewportProps> = ({
 
     ctx.clearRect(0, 0, frameWidth, frameHeight);
 
-    // 1. Draw ROI tracking box
+    // 1. ROI box
     const rx = cvConfig.roi.x * frameWidth;
     const ry = cvConfig.roi.y * frameHeight;
     const rw = cvConfig.roi.width * frameWidth;
     const rh = cvConfig.roi.height * frameHeight;
 
     ctx.save();
-    ctx.strokeStyle = 'rgba(34, 211, 238, 0.35)';
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.32)';
     ctx.lineWidth = 1.5;
     ctx.setLineDash([6, 4]);
     ctx.strokeRect(rx, ry, rw, rh);
     ctx.setLineDash([]);
-    ctx.fillStyle = 'rgba(34, 211, 238, 0.75)';
+    ctx.fillStyle = 'rgba(34, 211, 238, 0.72)';
     ctx.font = '600 11px ui-monospace, monospace';
     ctx.fillText('OPENCV ROI', rx + 8, ry + 16);
     ctx.restore();
 
-    // 2. Draw Catch Plane reference line
+    // 2. Catch Height marker line
     const catchY = calibration.catchPlaneNormalizedY * frameHeight;
     ctx.save();
-    ctx.strokeStyle = 'rgba(16, 185, 129, 0.85)';
-    ctx.lineWidth = 1.75;
+    ctx.strokeStyle = 'rgba(16, 185, 129, 0.9)';
+    ctx.lineWidth = 1.8;
     ctx.setLineDash([8, 5]);
     ctx.beginPath();
     ctx.moveTo(0, catchY);
@@ -84,51 +84,36 @@ export const VisionViewport: React.FC<VisionViewportProps> = ({
     ctx.stroke();
     ctx.setLineDash([]);
 
-    ctx.fillStyle = 'rgba(6, 78, 59, 0.85)';
-    ctx.fillRect(10, catchY - 22, 198, 18);
-    ctx.strokeStyle = 'rgba(16, 185, 129, 0.6)';
-    ctx.strokeRect(10, catchY - 22, 198, 18);
+    ctx.fillStyle = 'rgba(6, 78, 59, 0.88)';
+    ctx.fillRect(10, catchY - 22, 214, 18);
+    ctx.strokeStyle = 'rgba(16, 185, 129, 0.65)';
+    ctx.strokeRect(10, catchY - 22, 214, 18);
     ctx.fillStyle = '#6ee7b7';
     ctx.font = '600 10.5px ui-monospace, monospace';
-    ctx.fillText(`CATCH PLANE (drag y=${Math.round(catchY)}px)`, 16, catchY - 9);
+    ctx.fillText(`CATCH HEIGHT (drag y=${Math.round(catchY)}px)`, 16, catchY - 9);
     ctx.restore();
 
-    // 3. Draw Calibration circle highlight if recently calibrated
-    if (lastCalibrationCircle) {
+    // 3. Observed trajectory (cyan for 35% cutoff window, muted slate for post-cutoff held-out points)
+    if (samples.length > 0) {
       ctx.save();
-      ctx.strokeStyle = 'rgba(251, 191, 36, 0.85)';
-      ctx.lineWidth = 2;
-      ctx.setLineDash([4, 3]);
-      ctx.beginPath();
-      ctx.arc(
-        lastCalibrationCircle.cx,
-        lastCalibrationCircle.cy,
-        lastCalibrationCircle.diameterPx * 0.5,
-        0,
-        Math.PI * 2
-      );
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // 4. Draw observed trajectory path + half-flip crossing markers
-    if (samples.length > 1) {
-      ctx.save();
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.8)';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      for (let i = 0; i < samples.length; i++) {
-        const s = samples[i];
-        if (i === 0) ctx.moveTo(s.cxPx, s.cyPx);
-        else ctx.lineTo(s.cxPx, s.cyPx);
+      for (let i = 1; i < samples.length; i++) {
+        const prev = samples[i - 1];
+        const curr = samples[i];
+        ctx.strokeStyle = curr.usedInCutoff
+          ? 'rgba(34, 211, 238, 0.9)'
+          : 'rgba(148, 163, 184, 0.45)';
+        ctx.lineWidth = curr.usedInCutoff ? 2.4 : 1.5;
+        ctx.beginPath();
+        ctx.moveTo(prev.cxPx, prev.cyPx);
+        ctx.lineTo(curr.cxPx, curr.cyPx);
+        ctx.stroke();
       }
-      ctx.stroke();
 
       for (const s of samples) {
         if (s.isHalfFlipCrossing) {
           ctx.fillStyle = '#fbbf24';
-          ctx.strokeStyle = '#0f172a';
-          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = '#020617';
+          ctx.lineWidth = 1.4;
           ctx.beginPath();
           ctx.arc(s.cxPx, s.cyPx, 4.5, 0, Math.PI * 2);
           ctx.fill();
@@ -138,7 +123,7 @@ export const VisionViewport: React.FC<VisionViewportProps> = ({
       ctx.restore();
     }
 
-    // 5. Draw extrapolated parabolic landing arc
+    // 4. Extrapolated parabola from first 35% fit
     if (prediction.predictedArcPx.length > 1) {
       ctx.save();
       ctx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
@@ -169,12 +154,12 @@ export const VisionViewport: React.FC<VisionViewportProps> = ({
       ctx.restore();
     }
 
-    // 6. Draw live OpenCV fitted ellipse + orientation axis
+    // 5. Live OpenCV fitEllipse overlay
     const det = latestTelemetry?.detection;
     if (det && det.found) {
       ctx.save();
       ctx.translate(det.cx, det.cy);
-      const rad = (det.angleDeg * Math.PI) / 180;
+      const rad = (det.phiDeg * Math.PI) / 180;
       ctx.rotate(rad);
 
       ctx.strokeStyle = '#22d3ee';
@@ -183,7 +168,6 @@ export const VisionViewport: React.FC<VisionViewportProps> = ({
       ctx.ellipse(0, 0, det.majorAxisPx * 0.5, det.minorAxisPx * 0.5, 0, 0, Math.PI * 2);
       ctx.stroke();
 
-      // Major & minor axis lines
       ctx.strokeStyle = 'rgba(34, 211, 238, 0.55)';
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -192,36 +176,25 @@ export const VisionViewport: React.FC<VisionViewportProps> = ({
       ctx.moveTo(0, -det.minorAxisPx * 0.5);
       ctx.lineTo(0, det.minorAxisPx * 0.5);
       ctx.stroke();
-
       ctx.restore();
 
-      // Center reticle & info tag
       ctx.save();
       ctx.fillStyle = '#22d3ee';
       ctx.beginPath();
       ctx.arc(det.cx, det.cy, 3, 0, Math.PI * 2);
       ctx.fill();
 
-      const tag = `b/a=${det.aspectRatio.toFixed(2)}  ${det.methodUsed}`;
-      const tx = Math.min(frameWidth - 190, Math.max(8, det.cx + det.majorAxisPx * 0.55 + 8));
+      const tag = `b/a=${det.aspectRatio.toFixed(2)}  res=${det.ellipseResidual.toFixed(2)}`;
+      const tx = Math.min(frameWidth - 186, Math.max(8, det.cx + det.majorAxisPx * 0.55 + 8));
       const ty = Math.max(22, det.cy - 6);
-      ctx.fillStyle = 'rgba(2, 6, 23, 0.82)';
-      ctx.fillRect(tx - 4, ty - 12, 184, 17);
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.85)';
+      ctx.fillRect(tx - 4, ty - 12, 180, 17);
       ctx.fillStyle = '#67e8f9';
       ctx.font = '600 10.5px ui-monospace, monospace';
       ctx.fillText(tag, tx, ty);
       ctx.restore();
     }
-  }, [
-    frameWidth,
-    frameHeight,
-    latestTelemetry,
-    samples,
-    prediction,
-    calibration,
-    cvConfig,
-    lastCalibrationCircle,
-  ]);
+  }, [frameWidth, frameHeight, latestTelemetry, samples, prediction, calibration, cvConfig]);
 
   const handlePointer = (clientY: number, rect: DOMRect) => {
     const relY = (clientY - rect.top) / Math.max(1, rect.height);
@@ -236,9 +209,9 @@ export const VisionViewport: React.FC<VisionViewportProps> = ({
         : 'border-amber-500/40 bg-amber-950/70 text-amber-300';
 
   const phaseBadgeColor =
-    prediction.phase === 'LOCKED'
+    prediction.phase === 'LANDED'
       ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
-      : prediction.phase === 'CONVERGING'
+      : prediction.phase === 'CUTOFF_LOCKED'
         ? 'border-cyan-400/50 bg-cyan-500/20 text-cyan-200'
         : prediction.phase === 'TRACKING'
           ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
@@ -255,7 +228,7 @@ export const VisionViewport: React.FC<VisionViewportProps> = ({
           )}
           <span>
             {workerStatus === 'ready'
-              ? `OpenCV WASM ${opencvVersion ?? '4.10.0'} Ready`
+              ? `OpenCV ${opencvVersion ?? '4.10.0'} WASM • ${isAnalyzing ? 'Stepping' : 'Worker Idle'}`
               : workerDetail}
           </span>
         </div>
@@ -311,10 +284,14 @@ export const VisionViewport: React.FC<VisionViewportProps> = ({
 
       <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
         <span>
-          Resolution: {frameWidth}×{frameHeight}px • Scale:{' '}
-          {(calibration.metersPerPixel * 1000).toFixed(3)} mm/px ({calibration.coinDiameterPx.toFixed(1)} px/coin)
+          Auto Scale:{' '}
+          {prediction.autoMetersPerPixel !== null && prediction.maxMajorAxisPx !== null
+            ? `${(prediction.autoMetersPerPixel * 1000).toFixed(3)} mm/px (a_max=${prediction.maxMajorAxisPx.toFixed(1)}px)`
+            : 'Awaiting coin detection'}
         </span>
-        <span>Tip: Drag the green Catch Plane line directly on the viewport</span>
+        <span>
+          Cyan = 35% prediction window • Slate = held-out flight • Drag green Catch Line
+        </span>
       </div>
     </div>
   );

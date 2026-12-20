@@ -33,11 +33,11 @@ export const TrialHistoryPanel: React.FC<TrialHistoryPanelProps> = ({
         <div className="flex items-center gap-2">
           <History className="h-4 w-4 text-cyan-400" />
           <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-            Logged Trials & Empirical Verification
+            Logged Tosses &amp; 35%-Cutoff Accuracy
           </h2>
           {accuracyPct !== null && (
             <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-300 tabular-nums">
-              Accuracy: {hits}/{verified.length} ({accuracyPct.toFixed(1)}%)
+              {hits}/{verified.length} ({accuracyPct.toFixed(1)}%)
             </span>
           )}
         </div>
@@ -68,39 +68,38 @@ export const TrialHistoryPanel: React.FC<TrialHistoryPanelProps> = ({
 
       {trials.length === 0 ? (
         <p className="rounded-lg border border-dashed border-slate-800 bg-slate-950/60 py-5 text-center text-xs text-slate-400">
-          No completed flips logged yet. Launch a synthetic flip or toss a coin in front of your camera.
+          No completed tosses logged yet. Click &ldquo;Run 240fps Toss&rdquo; or analyze an uploaded slow-motion video.
         </p>
       ) : (
         <div className="overflow-x-auto">
           <table className="w-full text-left font-mono text-xs">
             <thead>
               <tr className="border-b border-slate-800 text-[11px] uppercase text-slate-400">
-                <th className="pb-2 pr-3">Source</th>
+                <th className="pb-2 pr-3">FPS</th>
                 <th className="pb-2 pr-3">Start</th>
                 <th className="pb-2 pr-3">Spin</th>
-                <th className="pb-2 pr-3">Apex</th>
-                <th className="pb-2 pr-3">Precession</th>
-                <th className="pb-2 pr-3">Predicted</th>
-                <th className="pb-2 pr-3">Actual Outcome</th>
+                <th className="pb-2 pr-3">Half-Turns N</th>
+                <th className="pb-2 pr-3">35% Pred</th>
+                <th className="pb-2 pr-3">ORB</th>
+                <th className="pb-2 pr-3">Actual</th>
                 <th className="pb-2">Match</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
               {trials.map((trial) => {
                 const isHit = trial.actualFace !== null && trial.actualFace === trial.predictedFace;
-                const conf = Math.max(trial.pHeads, trial.pTails) * 100;
                 return (
                   <tr key={trial.id} className="text-slate-200">
-                    <td className="py-2 pr-3 capitalize text-slate-400">{trial.sourceMode}</td>
+                    <td className="py-2 pr-3 text-slate-400 tabular-nums">{trial.captureFps}</td>
                     <td className="py-2 pr-3">{trial.initialFace}</td>
                     <td className="py-2 pr-3 tabular-nums">
-                      {trial.spinHz !== null ? `${trial.spinHz.toFixed(1)} Hz` : '—'}
+                      {trial.flipHz !== null ? `${trial.flipHz.toFixed(1)} Hz` : '—'}
+                      {trial.wobbleFlag && (
+                        <span className="ml-1 text-[10px] text-amber-300">(Wobble)</span>
+                      )}
                     </td>
                     <td className="py-2 pr-3 tabular-nums">
-                      {trial.apexHeightCm !== null ? `${trial.apexHeightCm.toFixed(1)} cm` : '—'}
-                    </td>
-                    <td className="py-2 pr-3 tabular-nums">
-                      {trial.precessionDeg !== null ? `${trial.precessionDeg.toFixed(1)}°` : '—'}
+                      {trial.predictedHalfTurnsN !== null ? trial.predictedHalfTurnsN : '—'}
                     </td>
                     <td className="py-2 pr-3">
                       <span
@@ -110,8 +109,11 @@ export const TrialHistoryPanel: React.FC<TrialHistoryPanelProps> = ({
                             : 'bg-slate-700 text-slate-100'
                         }`}
                       >
-                        {trial.predictedFace} ({conf.toFixed(0)}%)
+                        {trial.predictedFace} ({trial.confidenceScore}%)
                       </span>
+                    </td>
+                    <td className="py-2 pr-3 text-violet-300">
+                      {trial.orbVerifiedFace ?? '—'}
                     </td>
                     <td className="py-2 pr-3">
                       <div className="inline-flex gap-1">
@@ -122,7 +124,7 @@ export const TrialHistoryPanel: React.FC<TrialHistoryPanelProps> = ({
                             onClick={() => onSetActualFace(trial.id, f)}
                             className={`rounded px-1.5 py-0.5 text-[10.5px] transition ${
                               trial.actualFace === f
-                                ? 'bg-cyan-500 text-slate-950 font-bold'
+                                ? 'bg-cyan-500 font-bold text-slate-950'
                                 : 'bg-slate-800 text-slate-400 hover:bg-slate-700 hover:text-slate-200'
                             }`}
                           >

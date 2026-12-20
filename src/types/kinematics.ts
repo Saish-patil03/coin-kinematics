@@ -1,8 +1,10 @@
 export type CoinFace = 'HEADS' | 'TAILS';
 
-export type InputSourceMode = 'simulator' | 'camera' | 'video';
+export type InputSourceMode = 'synthetic' | 'slowmo-video';
 
-export type CvDetectionMethod = 'hybrid' | 'motion-ellipse' | 'hough-circle';
+export type CaptureFps = 30 | 60 | 120 | 240;
+
+export type VideoStreamTiming = 'slowmo-30fps' | 'realtime';
 
 export type WorkerInitStatus = 'booting' | 'loading-wasm' | 'ready' | 'error';
 
@@ -10,8 +12,6 @@ export interface CoinPreset {
   id: string;
   label: string;
   diameterMm: number;
-  thicknessMm: number;
-  massGrams: number;
 }
 
 export interface RoiBox {
@@ -23,172 +23,164 @@ export interface RoiBox {
 }
 
 export interface CvPipelineConfig {
-  method: CvDetectionMethod;
-  /** Binary diff / edge sensitivity threshold (5..120) */
-  diffThreshold: number;
   /** Odd Gaussian blur kernel size (3, 5, 7, 9) */
   blurKernel: number;
+  /** Minimum diff threshold floor before/with Otsu */
+  minDiffThreshold: number;
   /** Minimum contour area in pixels^2 */
   minAreaPx: number;
   /** Maximum contour area in pixels^2 */
   maxAreaPx: number;
-  /** Hough circle accumulator threshold (15..80) */
-  houghParam2: number;
-  /** Expected coin pixel radius range for Hough */
-  minRadiusPx: number;
-  maxRadiusPx: number;
+  /** Minimum contour solidity (area / convexHullArea) */
+  minSolidity: number;
   /** Normalized ROI box */
   roi: RoiBox;
 }
 
 export interface CoinDetection {
   found: boolean;
-  methodUsed: 'ellipse-contour' | 'min-area-rect' | 'hough-circle' | 'none';
-  /** Pixel coordinates in full frame */
+  methodUsed: 'fitEllipse' | 'minAreaRect' | 'none';
   cx: number;
   cy: number;
-  /** Major & minor ellipse axes in pixels */
   majorAxisPx: number;
   minorAxisPx: number;
-  /** Aspect ratio b / a in (0, 1] */
+  /** Aspect ratio r = b / a in (0, 1], approximating |cos(theta)| */
   aspectRatio: number;
-  /** Orientation angle in degrees (-90..90 or 0..180 from OpenCV) */
-  angleDeg: number;
-  /** Contour pixel area */
+  /** Orientation angle phi in degrees */
+  phiDeg: number;
   areaPx: number;
-  /** Mean grayscale intensity inside detected ellipse (0..255) */
-  meanIntensity: number;
-  /** Edge sharpness / gradient energy score */
-  edgeEnergy: number;
-  /** Detection confidence score (0..1) */
+  solidity: number;
+  /** Mean normalized radial residual of contour points against fitted ellipse */
+  ellipseResidual: number;
   confidence: number;
 }
 
 export interface CvFrameTelemetry {
   frameId: number;
-  timestampMs: number;
+  timestampSec: number;
   width: number;
   height: number;
   processingMs: number;
   detection: CoinDetection;
-  /** Calibration circle result when requested */
-  calibrationCircle: {
-    cx: number;
-    cy: number;
-    diameterPx: number;
-    confidence: number;
-  } | null;
 }
 
 export interface TrackedSample {
   id: number;
-  /** Seconds since start of current flip */
+  /** Physical flight time in seconds since launch */
   tSec: number;
-  /** Real capture timestamp in ms */
-  timestampMs: number;
   cxPx: number;
   cyPx: number;
-  /** Height above catch plane in meters (positive upwards) */
+  /** Height above catch line in meters (positive upwards) */
   heightMeters: number;
   majorAxisPx: number;
   minorAxisPx: number;
   aspectRatio: number;
-  angleDeg: number;
-  meanIntensity: number;
-  /** True when local minimum of b/a indicates edge-on half-flip */
+  phiDeg: number;
+  ellipseResidual: number;
+  solidity: number;
   isHalfFlipCrossing: boolean;
+  usedInCutoff: boolean;
+}
+
+export interface ConfidenceBreakdown {
+  totalScore: number;
+  ellipseScore: number;
+  meanEllipseResidual: number;
+  parabolaScore: number;
+  parabolaRSquared: number;
+  nyquistScore: number;
+  nyquistMargin: number | null;
+  lowNyquistWarning: boolean;
+  boundaryScore: number;
+  halfTurnContinuous: number | null;
+  distanceToHalfInt: number | null;
 }
 
 export interface KinematicsPrediction {
-  phase: 'IDLE' | 'CALIBRATING' | 'TRACKING' | 'CONVERGING' | 'LOCKED';
-  sampleCount: number;
-  flightTimeSec: number;
-  /** Quadratic regression coefficients y(t) = c0 + c1*t + c2*t^2 in pixel space */
+  phase: 'IDLE' | 'TRACKING' | 'CUTOFF_LOCKED' | 'LANDED';
+  cutoffFraction: number;
+  cutoffTimeSec: number | null;
+  cutoffSampleCount: number;
+  totalSampleCount: number;
+  /** Maximum observed major axis a_max in pixels */
+  maxMajorAxisPx: number | null;
+  /** Auto-calibrated spatial scale from a_max and coin diameter mm */
+  autoMetersPerPixel: number | null;
   parabolaPx: {
-    c0: number;
-    c1: number;
-    c2: number;
+    y0: number;
+    vyPx: number;
+    gPx: number;
     rSquared: number;
   } | null;
-  /** Vertical velocity vy in m/s (positive upwards) */
   vyMetersPerSec: number | null;
-  /** Horizontal drift velocity vx in m/s */
   vxMetersPerSec: number | null;
-  /** Estimated effective gravity in m/s^2 from pixel/time fit */
   gEffMetersPerSec2: number | null;
-  /** Predicted apex height above catch line in meters */
   apexHeightMeters: number | null;
-  /** Predicted remaining time until coin crosses catch line */
-  timeToCatchSec: number | null;
-  /** Total predicted flight duration from launch to catch */
-  totalFlightSec: number | null;
-  /** Estimated angular spin rate (rad/s) */
+  tCatchSec: number | null;
   omegaRadPerSec: number | null;
-  /** Spin rate uncertainty (rad/s) */
-  omegaSigmaRadPerSec: number | null;
-  /** Spin frequency in flips per second (Hz) */
-  spinHz: number | null;
-  /** Completed half-flips observed so far */
-  observedHalfFlips: number;
-  /** Predicted total half-flips at catch */
-  predictedTotalHalfFlips: number | null;
-  /** Estimated Diaconis precession cone angle (degrees) */
-  precessionAngleDeg: number | null;
-  /** Unwrapped phase angle theta(t_now) in radians */
-  currentPhaseRad: number | null;
-  /** Predicted landing face probabilities */
-  pHeads: number;
-  pTails: number;
+  flipHz: number | null;
+  observedCrossings: number;
+  minAspectRatio: number | null;
+  /** Diaconis non-flip wobble flag when r(t) never drops below 0.35 */
+  wobbleFlag: boolean;
+  /** Rounded half-turns N = round((omega * t_catch) / pi) */
+  predictedHalfTurnsN: number | null;
   predictedFace: CoinFace;
-  /** Confidence in binary prediction (0.5..1.0 mapped to 0..100%) */
-  predictionConfidence: number;
-  /** Forecasted parabolic trajectory points for overlay (in frame pixels) */
+  confidence: ConfidenceBreakdown;
   predictedArcPx: Array<{ x: number; y: number }>;
-  /** Predicted catch point (x, y) on catch plane */
   predictedCatchPointPx: { x: number; y: number } | null;
-  /** Probability evolution across samples */
-  probabilityHistory: Array<{ tSec: number; pHeads: number; pTails: number }>;
 }
 
 export interface CalibrationState {
   coinPresetId: string;
   coinDiameterMm: number;
-  /** Calibrated coin major diameter in pixels */
-  coinDiameterPx: number;
-  /** Derived spatial scale (meters per pixel) */
-  metersPerPixel: number;
-  /** Playback / camera slow-motion factor: 1 = realtime, 4 = 120fps@30fps playback */
-  slowMoFactor: number;
-  /** Normalized Y position (0..1) of the catch/landing reference plane */
+  captureFps: CaptureFps;
+  videoTiming: VideoStreamTiming;
   catchPlaneNormalizedY: number;
-  /** Starting face at launch */
   initialFace: CoinFace;
 }
 
-export interface SimulatorConfig {
+export interface SyntheticConfig {
   launchSpeedMetersPerSec: number;
   horizontalDriftMetersPerSec: number;
   spinRateHz: number;
   precessionDeg: number;
   initialFace: CoinFace;
   noiseLevel: number;
-  paused: boolean;
+  stepDelayMs: number;
+}
+
+export interface OrbTemplateStatus {
+  headsLoaded: boolean;
+  tailsLoaded: boolean;
+  headsKeypoints: number;
+  tailsKeypoints: number;
+}
+
+export interface OrbVerificationResult {
+  matchedFace: CoinFace | 'INCONCLUSIVE';
+  headsGoodMatches: number;
+  tailsGoodMatches: number;
+  headsAvgDist: number | null;
+  tailsAvgDist: number | null;
+  landedKeypoints: number;
+  processingMs: number;
 }
 
 export interface TrialRecord {
   id: string;
   createdAt: string;
   sourceMode: InputSourceMode;
+  captureFps: CaptureFps;
   coinLabel: string;
   initialFace: CoinFace;
   predictedFace: CoinFace;
   actualFace: CoinFace | null;
-  pHeads: number;
-  pTails: number;
-  spinHz: number | null;
-  apexHeightCm: number | null;
-  precessionDeg: number | null;
-  totalHalfFlips: number | null;
+  confidenceScore: number;
+  flipHz: number | null;
+  predictedHalfTurnsN: number | null;
+  wobbleFlag: boolean;
+  orbVerifiedFace: CoinFace | 'INCONCLUSIVE' | null;
 }
 
 export type WorkerInboundMessage =
@@ -206,21 +198,34 @@ export type WorkerInboundMessage =
       type: 'CLEAR_BACKGROUND';
     }
   | {
-      type: 'CALIBRATE_CIRCLE';
+      type: 'PROCESS_FRAME';
       frameId: number;
+      timestampSec: number;
       width: number;
       height: number;
       buffer: ArrayBuffer;
       config: CvPipelineConfig;
     }
   | {
-      type: 'PROCESS_FRAME';
-      frameId: number;
-      timestampMs: number;
+      type: 'SET_ORB_TEMPLATE';
+      face: CoinFace;
       width: number;
       height: number;
       buffer: ArrayBuffer;
-      config: CvPipelineConfig;
+    }
+  | {
+      type: 'CLEAR_ORB_TEMPLATES';
+    }
+  | {
+      type: 'VERIFY_LANDED_ORB';
+      width: number;
+      height: number;
+      buffer: ArrayBuffer;
+      cropHint?: {
+        cx: number;
+        cy: number;
+        radiusPx: number;
+      };
     };
 
 export type WorkerOutboundMessage =
@@ -238,6 +243,14 @@ export type WorkerOutboundMessage =
   | {
       type: 'TELEMETRY';
       telemetry: CvFrameTelemetry;
+    }
+  | {
+      type: 'ORB_TEMPLATE_ACK';
+      templateStatus: OrbTemplateStatus;
+    }
+  | {
+      type: 'ORB_RESULT';
+      result: OrbVerificationResult;
     }
   | {
       type: 'ERROR';

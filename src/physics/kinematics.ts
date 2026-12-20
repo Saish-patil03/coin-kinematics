@@ -1,36 +1,18 @@
-import { GRAVITY_M_S2 } from '../constants/coins';
+import {
+  GRAVITY_M_S2,
+  NYQUIST_MIN_RECOMMENDED_MARGIN,
+  PREDICTION_CUTOFF_FRACTION,
+  WOBBLE_MIN_ASPECT_THRESHOLD,
+} from '../constants/coins';
 import type {
   CalibrationState,
   CoinDetection,
   CoinFace,
+  ConfidenceBreakdown,
   KinematicsPrediction,
   TrackedSample,
 } from '../types/kinematics';
 
-/**
- * Abramowitz & Stegun 7.1.26 rational approximation for error function erf(x).
- * Maximum error < 1.5e-7.
- */
-function erf(x: number): number {
-  const sign = x < 0 ? -1 : 1;
-  const ax = Math.abs(x);
-  const t = 1 / (1 + 0.3275911 * ax);
-  const y =
-    1 -
-    ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t +
-      0.254829592) *
-      t *
-      Math.exp(-ax * ax);
-  return sign * y;
-}
-
-function normalCdf(z: number): number {
-  return 0.5 * (1 + erf(z / Math.SQRT2));
-}
-
-/**
- * Solve 3x3 linear system A * x = b using Gaussian elimination with partial pivoting.
- */
 function solve3x3(a: number[][], b: number[]): [number, number, number] | null {
   const m = [
     [a[0][0], a[0][1], a[0][2], b[0]],
@@ -48,9 +30,7 @@ function solve3x3(a: number[][], b: number[]): [number, number, number] | null {
         pivotRow = row;
       }
     }
-    if (maxAbs < 1e-10) {
-      return null;
-    }
+    if (maxAbs < 1e-10) return null;
     if (pivotRow !== col) {
       const tmp = m[col];
       m[col] = m[pivotRow];
@@ -76,98 +56,6 @@ function solve3x3(a: number[][], b: number[]): [number, number, number] | null {
   return [x0, x1, x2];
 }
 
-function fitQuadratic(
-  ts: number[],
-  ys: number[],
-  priorC2Px: number
-): { c0: number; c1: number; c2: number; rSquared: number; usedPrior: boolean } | null {
-  const n = ts.length;
-  if (n < 3) {
-    return null;
-  }
-
-  // Fit y(t) = c0 + c1*t + c2*t^2 with slightly higher weight on recent frames
-  let s0 = 0;
-  let s1 = 0;
-  let s2 = 0;
-  let s3 = 0;
-  let s4 = 0;
-  let b0 = 0;
-  let b1 = 0;
-  let b2 = 0;
-
-  for (let i = 0; i < n; i++) {
-    const t = ts[i];
-    const y = ys[i];
-    const w = 0.65 + 0.35 * (i / Math.max(1, n - 1));
-    const t2 = t * t;
-    s0 += w;
-    s1 += w * t;
-    s2 += w * t2;
-    s3 += w * t2 * t;
-    s4 += w * t2 * t2;
-    b0 += w * y;
-    b1 += w * t * y;
-    b2 += w * t2 * y;
-  }
-
-  const solved = solve3x3(
-    [
-      [s0, s1, s2],
-      [s1, s2, s3],
-      [s2, s3, s4],
-    ],
-    [b0, b1, b2]
-  );
-
-  let c0: number;
-  let c1: number;
-  let c2: number;
-  let usedPrior = false;
-
-  // Early in flight or under noise, unconstrained c2 can dip negative/small; regularize with g prior.
-  if (!solved || (n < 10 && solved[2] < priorC2Px * 0.25) || solved[2] <= 5) {
-    usedPrior = true;
-    c2 = priorC2Px;
-    // Fit y - c2*t^2 = c0 + c1*t
-    let sumT = 0;
-    let sumT2 = 0;
-    let sumZ = 0;
-    let sumTZ = 0;
-    for (let i = 0; i < n; i++) {
-      const t = ts[i];
-      const z = ys[i] - c2 * t * t;
-      sumT += t;
-      sumT2 += t * t;
-      sumZ += z;
-      sumTZ += t * z;
-    }
-    const denom = n * sumT2 - sumT * sumT;
-    if (Math.abs(denom) < 1e-9) {
-      return null;
-    }
-    c1 = (n * sumTZ - sumT * sumZ) / denom;
-    c0 = (sumZ - c1 * sumT) / n;
-  } else {
-    [c0, c1, c2] = solved;
-  }
-
-  let meanY = 0;
-  for (let i = 0; i < n; i++) meanY += ys[i];
-  meanY /= n;
-
-  let ssTot = 0;
-  let ssRes = 0;
-  for (let i = 0; i < n; i++) {
-    const pred = c0 + c1 * ts[i] + c2 * ts[i] * ts[i];
-    ssRes += (ys[i] - pred) ** 2;
-    ssTot += (ys[i] - meanY) ** 2;
-  }
-  const rSquared = ssTot > 1e-6 ? Math.max(0, 1 - ssRes / ssTot) : 0.99;
-
-  return { c0, c1, c2, rSquared, usedPrior };
-}
-
 function fitLinear(xs: number[], ys: number[]): { slope: number; intercept: number } | null {
   const n = xs.length;
   if (n < 2) return null;
@@ -188,6 +76,96 @@ function fitLinear(xs: number[], ys: number[]): { slope: number; intercept: numb
   return { slope, intercept };
 }
 
+/**
+ * Fit y(t) = y0 + vyPx * t + 0.5 * gPx * t^2 using least squares.
+ */
+function fitParabola(
+  ts: number[],
+  ys: number[],
+  priorGPx: number
+): { y0: number; vyPx: number; gPx: number; rSquared: number; usedPrior: boolean } | null {
+  const n = ts.length;
+  if (n < 3) return null;
+
+  let s0 = 0;
+  let s1 = 0;
+  let s2 = 0;
+  let s3 = 0;
+  let s4 = 0;
+  let b0 = 0;
+  let b1 = 0;
+  let b2 = 0;
+
+  for (let i = 0; i < n; i++) {
+    const t = ts[i];
+    const y = ys[i];
+    const t2 = t * t;
+    s0 += 1;
+    s1 += t;
+    s2 += t2;
+    s3 += t2 * t;
+    s4 += t2 * t2;
+    b0 += y;
+    b1 += t * y;
+    b2 += t2 * y;
+  }
+
+  const solved = solve3x3(
+    [
+      [s0, s1, s2],
+      [s1, s2, s3],
+      [s2, s3, s4],
+    ],
+    [b0, b1, b2]
+  );
+
+  let y0: number;
+  let vyPx: number;
+  let c2: number;
+  let usedPrior = false;
+
+  // In image coordinates (+y downward), physical gravity gPx > 0 => c2 = 0.5 * gPx > 0
+  if (!solved || solved[2] <= 15 || (n < 8 && solved[2] < priorGPx * 0.15)) {
+    usedPrior = true;
+    c2 = 0.5 * priorGPx;
+    let sumT = 0;
+    let sumT2 = 0;
+    let sumZ = 0;
+    let sumTZ = 0;
+    for (let i = 0; i < n; i++) {
+      const t = ts[i];
+      const z = ys[i] - c2 * t * t;
+      sumT += t;
+      sumT2 += t * t;
+      sumZ += z;
+      sumTZ += t * z;
+    }
+    const denom = n * sumT2 - sumT * sumT;
+    if (Math.abs(denom) < 1e-9) return null;
+    vyPx = (n * sumTZ - sumT * sumZ) / denom;
+    y0 = (sumZ - vyPx * sumT) / n;
+  } else {
+    [y0, vyPx, c2] = solved;
+  }
+
+  const gPx = 2 * c2;
+
+  let meanY = 0;
+  for (let i = 0; i < n; i++) meanY += ys[i];
+  meanY /= n;
+
+  let ssTot = 0;
+  let ssRes = 0;
+  for (let i = 0; i < n; i++) {
+    const pred = y0 + vyPx * ts[i] + c2 * ts[i] * ts[i];
+    ssRes += (ys[i] - pred) ** 2;
+    ssTot += (ys[i] - meanY) ** 2;
+  }
+  const rSquared = ssTot > 1e-6 ? Math.max(0, 1 - ssRes / ssTot) : 0.99;
+
+  return { y0, vyPx, gPx, rSquared, usedPrior };
+}
+
 export interface CrossingEvent {
   sampleIndex: number;
   tSec: number;
@@ -195,31 +173,29 @@ export interface CrossingEvent {
 }
 
 /**
- * Detect local minima in b/a aspect ratio corresponding to edge-on half-flips (theta = (k - 0.5) * pi).
- * Applies 3-point parabolic sub-sample interpolation for accurate crossing timestamps.
+ * Detect local minima of r(t) = b/a with sub-frame parabolic interpolation.
  */
-export function detectHalfFlipCrossings(samples: TrackedSample[]): CrossingEvent[] {
+export function detectAspectMinima(samples: TrackedSample[]): CrossingEvent[] {
   if (samples.length < 4) return [];
 
   const smoothed = samples.map((s, i) => {
     const prev = samples[Math.max(0, i - 1)].aspectRatio;
     const next = samples[Math.min(samples.length - 1, i + 1)].aspectRatio;
-    return 0.2 * prev + 0.6 * s.aspectRatio + 0.2 * next;
+    return 0.15 * prev + 0.7 * s.aspectRatio + 0.15 * next;
   });
 
   const crossings: CrossingEvent[] = [];
-  let lastAcceptedIdx = -10;
+  let lastIdx = -10;
 
   for (let i = 1; i < samples.length - 1; i++) {
     const rPrev = smoothed[i - 1];
     const rCurr = smoothed[i];
     const rNext = smoothed[i + 1];
 
-    const isLocalMin = rCurr <= rPrev && rCurr < rNext;
-    const isEdgeLike = rCurr < 0.64 && (rPrev - rCurr > 0.015 || rNext - rCurr > 0.015);
+    const isMin = rCurr <= rPrev && rCurr < rNext;
+    const isDrop = rCurr < 0.65 && (rPrev - rCurr > 0.012 || rNext - rCurr > 0.012);
 
-    if (isLocalMin && isEdgeLike && i - lastAcceptedIdx >= 3) {
-      // Parabolic vertex offset in sample index units
+    if (isMin && isDrop && i - lastIdx >= 3) {
       const denom = rPrev - 2 * rCurr + rNext;
       let offset = 0;
       if (Math.abs(denom) > 1e-6) {
@@ -237,39 +213,71 @@ export function detectHalfFlipCrossings(samples: TrackedSample[]): CrossingEvent
         tSec: Math.max(0, tInterp),
         minAspect: samples[i].aspectRatio,
       });
-      lastAcceptedIdx = i;
+      lastIdx = i;
     }
   }
 
   return crossings;
 }
 
-export function createIdlePrediction(initialFace: CoinFace): KinematicsPrediction {
+function solveCatchTime(
+  y0: number,
+  vyPx: number,
+  gPx: number,
+  catchY: number
+): number | null {
+  const c2 = 0.5 * gPx;
+  if (c2 <= 1e-6) return null;
+  const disc = vyPx * vyPx - 4 * c2 * (y0 - catchY);
+  if (disc < 0) return null;
+  const tCatch = (-vyPx + Math.sqrt(disc)) / (2 * c2);
+  return Number.isFinite(tCatch) && tCatch > 0.04 ? tCatch : null;
+}
+
+function emptyConfidence(captureFps: number): ConfidenceBreakdown {
+  return {
+    totalScore: 0,
+    ellipseScore: 0,
+    meanEllipseResidual: 0,
+    parabolaScore: 0,
+    parabolaRSquared: 0,
+    nyquistScore: 0,
+    nyquistMargin: null,
+    lowNyquistWarning: captureFps < 60,
+    boundaryScore: 0,
+    halfTurnContinuous: null,
+    distanceToHalfInt: null,
+  };
+}
+
+export function createIdlePrediction(
+  initialFace: CoinFace,
+  captureFps: number
+): KinematicsPrediction {
   return {
     phase: 'IDLE',
-    sampleCount: 0,
-    flightTimeSec: 0,
+    cutoffFraction: PREDICTION_CUTOFF_FRACTION,
+    cutoffTimeSec: null,
+    cutoffSampleCount: 0,
+    totalSampleCount: 0,
+    maxMajorAxisPx: null,
+    autoMetersPerPixel: null,
     parabolaPx: null,
     vyMetersPerSec: null,
     vxMetersPerSec: null,
     gEffMetersPerSec2: null,
     apexHeightMeters: null,
-    timeToCatchSec: null,
-    totalFlightSec: null,
+    tCatchSec: null,
     omegaRadPerSec: null,
-    omegaSigmaRadPerSec: null,
-    spinHz: null,
-    observedHalfFlips: 0,
-    predictedTotalHalfFlips: null,
-    precessionAngleDeg: null,
-    currentPhaseRad: null,
-    pHeads: initialFace === 'HEADS' ? 0.508 : 0.492,
-    pTails: initialFace === 'TAILS' ? 0.508 : 0.492,
+    flipHz: null,
+    observedCrossings: 0,
+    minAspectRatio: null,
+    wobbleFlag: false,
+    predictedHalfTurnsN: null,
     predictedFace: initialFace,
-    predictionConfidence: 50.8,
+    confidence: emptyConfidence(captureFps),
     predictedArcPx: [],
     predictedCatchPointPx: null,
-    probabilityHistory: [],
   };
 }
 
@@ -277,81 +285,116 @@ export function computeKinematicsPrediction(
   samples: TrackedSample[],
   calibration: CalibrationState,
   frameWidth: number,
-  frameHeight: number,
-  previousProbHistory: Array<{ tSec: number; pHeads: number; pTails: number }>
+  frameHeight: number
 ): {
   prediction: KinematicsPrediction;
   crossingIndices: Set<number>;
+  cutoffIndices: Set<number>;
 } {
   if (samples.length === 0) {
     return {
-      prediction: createIdlePrediction(calibration.initialFace),
+      prediction: createIdlePrediction(calibration.initialFace, calibration.captureFps),
       crossingIndices: new Set(),
+      cutoffIndices: new Set(),
     };
   }
 
-  const latest = samples[samples.length - 1];
   const catchY = calibration.catchPlaneNormalizedY * frameHeight;
-  const mPerPx = calibration.metersPerPixel;
-  const priorC2Px = (0.5 * GRAVITY_M_S2) / Math.max(1e-6, mPerPx);
 
-  const ts = samples.map((s) => s.tSec);
-  const xs = samples.map((s) => s.cxPx);
-  const ys = samples.map((s) => s.cyPx);
+  // 1. Auto-calibrate scale from maximum observed major axis a_max
+  let maxMajorAxisPx = 0;
+  for (const s of samples) {
+    if (s.majorAxisPx > maxMajorAxisPx) {
+      maxMajorAxisPx = s.majorAxisPx;
+    }
+  }
+  const autoMetersPerPixel =
+    maxMajorAxisPx > 4 ? calibration.coinDiameterMm / 1000 / maxMajorAxisPx : 0.00055;
+  const priorGPx = GRAVITY_M_S2 / Math.max(1e-6, autoMetersPerPixel);
 
-  // 1. Vertical parabolic fit & horizontal drift
-  const quad = fitQuadratic(ts, ys, priorC2Px);
-  const xFit = fitLinear(ts, xs);
+  // 2. Iteratively determine the 35% prediction cutoff window ONLY
+  // Start with full observed span (up to reasonable early window) to estimate t_catch, then restrict to t <= 0.35 * t_catch.
+  let cutoffTimeSec: number | null = null;
+  let cutoffSamples = samples;
+
+  if (samples.length >= 6) {
+    let estCatch: number | null = null;
+    for (let iter = 0; iter < 3; iter++) {
+      const subset =
+        estCatch !== null
+          ? samples.filter((s) => s.tSec <= estCatch! * PREDICTION_CUTOFF_FRACTION)
+          : samples;
+      const working = subset.length >= 5 ? subset : samples.slice(0, Math.min(samples.length, 10));
+      const fit = fitParabola(
+        working.map((s) => s.tSec),
+        working.map((s) => s.cyPx),
+        priorGPx
+      );
+      if (!fit) break;
+      const solved = solveCatchTime(fit.y0, fit.vyPx, fit.gPx, catchY);
+      if (solved === null) break;
+      estCatch = solved;
+    }
+
+    if (estCatch !== null) {
+      cutoffTimeSec = estCatch * PREDICTION_CUTOFF_FRACTION;
+      const filtered = samples.filter((s) => s.tSec <= cutoffTimeSec!);
+      if (filtered.length >= 5) {
+        cutoffSamples = filtered;
+      }
+    }
+  }
+
+  const cutoffIndices = new Set(cutoffSamples.map((s) => s.id));
+
+  // 3. Fit least-squares parabola y(t) = y0 + vy*t + 0.5*g_px*t^2 strictly on cutoffSamples
+  const quad = fitParabola(
+    cutoffSamples.map((s) => s.tSec),
+    cutoffSamples.map((s) => s.cyPx),
+    priorGPx
+  );
+  const xFit = fitLinear(
+    cutoffSamples.map((s) => s.tSec),
+    cutoffSamples.map((s) => s.cxPx)
+  );
 
   let vyMetersPerSec: number | null = null;
   let vxMetersPerSec: number | null = null;
   let gEffMetersPerSec2: number | null = null;
   let apexHeightMeters: number | null = null;
-  let timeToCatchSec: number | null = null;
-  let totalFlightSec: number | null = null;
+  let tCatchSec: number | null = null;
   let predictedCatchPointPx: { x: number; y: number } | null = null;
   const predictedArcPx: Array<{ x: number; y: number }> = [];
 
   if (xFit) {
-    vxMetersPerSec = xFit.slope * mPerPx;
+    vxMetersPerSec = xFit.slope * autoMetersPerPixel;
   }
 
   if (quad) {
-    const { c0, c1, c2 } = quad;
-    // Current vertical speed (positive upwards, image Y is downward)
-    const vyPxPerSecNow = -(c1 + 2 * c2 * latest.tSec);
-    vyMetersPerSec = vyPxPerSecNow * mPerPx;
-    gEffMetersPerSec2 = 2 * c2 * mPerPx;
+    vyMetersPerSec = -quad.vyPx * autoMetersPerPixel;
+    gEffMetersPerSec2 = quad.gPx * autoMetersPerPixel;
 
-    const tApex = -c1 / (2 * c2);
-    const yApexPx = c0 + c1 * tApex + c2 * tApex * tApex;
-    apexHeightMeters = Math.max(0, (catchY - yApexPx) * mPerPx);
+    const c2 = 0.5 * quad.gPx;
+    const tApex = -quad.vyPx / (2 * c2);
+    const yApexPx = quad.y0 + quad.vyPx * tApex + c2 * tApex * tApex;
+    apexHeightMeters = Math.max(0, (catchY - yApexPx) * autoMetersPerPixel);
 
-    // Solve c0 + c1*t + c2*t^2 = catchY
-    const disc = c1 * c1 - 4 * c2 * (c0 - catchY);
-    if (disc >= 0) {
-      const sqrtDisc = Math.sqrt(disc);
-      const tCatch = (-c1 + sqrtDisc) / (2 * c2);
-      if (tCatch >= latest.tSec) {
-        totalFlightSec = tCatch;
-        timeToCatchSec = Math.max(0, tCatch - latest.tSec);
-      } else {
-        totalFlightSec = latest.tSec;
-        timeToCatchSec = 0;
-      }
-
-      const endT = Math.max(latest.tSec, totalFlightSec ?? latest.tSec);
-      const steps = 26;
+    tCatchSec = solveCatchTime(quad.y0, quad.vyPx, quad.gPx, catchY);
+    if (tCatchSec !== null) {
+      cutoffTimeSec = tCatchSec * PREDICTION_CUTOFF_FRACTION;
+      const steps = 30;
       for (let i = 0; i <= steps; i++) {
-        const tSample = latest.tSec + ((endT - latest.tSec) * i) / steps;
-        const pxY = c0 + c1 * tSample + c2 * tSample * tSample;
-        const pxX = xFit ? xFit.intercept + xFit.slope * tSample : latest.cxPx;
+        const t = (tCatchSec * i) / steps;
+        const py = quad.y0 + quad.vyPx * t + c2 * t * t;
+        const px = xFit ? xFit.intercept + xFit.slope * t : cutoffSamples[cutoffSamples.length - 1].cxPx;
         predictedArcPx.push({
-          x: Math.max(0, Math.min(frameWidth, pxX)),
-          y: Math.max(0, Math.min(frameHeight, pxY)),
+          x: Math.max(0, Math.min(frameWidth, px)),
+          y: Math.max(0, Math.min(frameHeight, py)),
         });
       }
-      const catchX = xFit ? xFit.intercept + xFit.slope * endT : latest.cxPx;
+      const catchX = xFit
+        ? xFit.intercept + xFit.slope * tCatchSec
+        : cutoffSamples[cutoffSamples.length - 1].cxPx;
       predictedCatchPointPx = {
         x: Math.max(0, Math.min(frameWidth, catchX)),
         y: catchY,
@@ -359,157 +402,130 @@ export function computeKinematicsPrediction(
     }
   }
 
-  // 2. Angular velocity, precession cone angle, and half-flip counting
-  const crossings = detectHalfFlipCrossings(samples);
-  const crossingIndices = new Set(crossings.map((c) => c.sampleIndex));
-  const observedHalfFlips = crossings.length;
+  // 4. Detect aspect-ratio minima inside cutoffSamples for omega & Diaconis wobble check
+  const crossings = detectAspectMinima(cutoffSamples);
+  const crossingIndices = new Set(crossings.map((c) => cutoffSamples[c.sampleIndex].id));
 
-  let minObservedAspect = 1;
-  for (const s of samples) {
-    if (s.aspectRatio < minObservedAspect) {
-      minObservedAspect = s.aspectRatio;
-    }
+  let minAspectRatio = 1;
+  let residualSum = 0;
+  for (const s of cutoffSamples) {
+    if (s.aspectRatio < minAspectRatio) minAspectRatio = s.aspectRatio;
+    residualSum += s.ellipseResidual;
   }
-  const precessionAngleDeg =
-    samples.length >= 4
-      ? (Math.asin(Math.max(0, Math.min(0.95, minObservedAspect))) * 180) / Math.PI
-      : null;
+  const meanEllipseResidual = residualSum / Math.max(1, cutoffSamples.length);
+
+  const wobbleFlag =
+    cutoffSamples.length >= 8 && minAspectRatio >= WOBBLE_MIN_ASPECT_THRESHOLD;
 
   let omegaRadPerSec: number | null = null;
-  let omegaSigmaRadPerSec: number | null = null;
-  let currentPhaseRad: number | null = null;
-
   if (crossings.length >= 2) {
-    // Fit linear phase: crossing k (0-indexed) corresponds to phase (k + 0.5) * pi
     const tCross = crossings.map((c) => c.tSec);
     const phiCross = crossings.map((_, idx) => (idx + 0.5) * Math.PI);
     const omegaFit = fitLinear(tCross, phiCross);
     if (omegaFit && omegaFit.slope > 1) {
       omegaRadPerSec = omegaFit.slope;
-      // Estimate spin rate uncertainty from inter-crossing period jitter
-      const periods: number[] = [];
-      for (let i = 1; i < crossings.length; i++) {
-        const dt = crossings[i].tSec - crossings[i - 1].tSec;
-        if (dt > 0.005) {
-          periods.push(Math.PI / dt);
-        }
-      }
-      if (periods.length >= 2) {
-        const meanW = periods.reduce((acc, v) => acc + v, 0) / periods.length;
-        const variance =
-          periods.reduce((acc, v) => acc + (v - meanW) ** 2, 0) / periods.length;
-        omegaSigmaRadPerSec = Math.max(1.2, Math.sqrt(variance) / Math.sqrt(periods.length));
-      } else {
-        omegaSigmaRadPerSec = Math.max(2.5, omegaRadPerSec * 0.08);
-      }
-
-      const lastCross = crossings[crossings.length - 1];
-      const lastCrossPhase = (crossings.length - 0.5) * Math.PI;
-      currentPhaseRad = lastCrossPhase + omegaRadPerSec * (latest.tSec - lastCross.tSec);
     }
-  } else if (samples.length >= 3) {
-    // Early-flight derivative estimate using arccos(r) unwrapped monotonically
-    const rFloor = crossings.length === 1 ? crossings[0].minAspect * 0.9 : 0.04;
-    const normCos = (r: number) => {
-      const denom = Math.max(0.15, 1 - rFloor * rFloor);
-      return Math.sqrt(Math.max(0, Math.min(1, (r * r - rFloor * rFloor) / denom)));
-    };
-
-    const windowStart = Math.max(0, samples.length - 6);
+  } else if (cutoffSamples.length >= 4 && !wobbleFlag) {
+    // Fallback angular rate from unwrapped arccos(r) inside early cutoff samples
     const rates: number[] = [];
-    for (let i = windowStart + 1; i < samples.length; i++) {
-      const dt = samples[i].tSec - samples[i - 1].tSec;
-      if (dt > 0.001) {
-        const a0 = Math.acos(normCos(samples[i - 1].aspectRatio));
-        const a1 = Math.acos(normCos(samples[i].aspectRatio));
+    for (let i = 1; i < cutoffSamples.length; i++) {
+      const dt = cutoffSamples[i].tSec - cutoffSamples[i - 1].tSec;
+      if (dt > 0.0005) {
+        const a0 = Math.acos(Math.max(0, Math.min(1, cutoffSamples[i - 1].aspectRatio)));
+        const a1 = Math.acos(Math.max(0, Math.min(1, cutoffSamples[i].aspectRatio)));
         const dTheta = Math.abs(a1 - a0);
-        if (dTheta > 0.03) {
+        if (dTheta > 0.02) {
           rates.push(dTheta / dt);
         }
       }
     }
     if (rates.length > 0) {
-      const avgRate = rates.reduce((a, b) => a + b, 0) / rates.length;
-      omegaRadPerSec = Math.max(4, Math.min(220, avgRate));
-      omegaSigmaRadPerSec = Math.max(8, omegaRadPerSec * 0.28);
-      if (crossings.length === 1) {
-        currentPhaseRad = 0.5 * Math.PI + omegaRadPerSec * (latest.tSec - crossings[0].tSec);
-      } else {
-        currentPhaseRad = Math.acos(normCos(latest.aspectRatio));
-      }
+      omegaRadPerSec = rates.reduce((a, b) => a + b, 0) / rates.length;
     }
   }
 
-  // 3. Probabilistic Gaussian parity integration at catch time
-  let pSameFace = 0.508; // Diaconis dynamical bias prior for starting face
-  let predictedTotalHalfFlips: number | null = null;
+  const flipHz = omegaRadPerSec !== null ? omegaRadPerSec / (2 * Math.PI) : null;
 
-  if (
-    omegaRadPerSec !== null &&
-    currentPhaseRad !== null &&
-    timeToCatchSec !== null
-  ) {
-    const thetaCatch = currentPhaseRad + omegaRadPerSec * timeToCatchSec;
-    predictedTotalHalfFlips = thetaCatch / Math.PI;
+  // 5. Predict half-turns N = round((omega * t_catch) / pi) and landing face
+  let halfTurnContinuous: number | null = null;
+  let predictedHalfTurnsN: number | null = null;
+  let predictedFace: CoinFace = calibration.initialFace;
 
-    const r2Penalty = quad ? (1 - quad.rSquared) * 0.35 : 0.12;
-    const tCatchSigma = Math.max(0.004, r2Penalty + (quad?.usedPrior ? 0.025 : 0.006));
-    const wSigma = omegaSigmaRadPerSec ?? omegaRadPerSec * 0.15;
-
-    const sigmaTheta = Math.max(
-      0.16,
-      Math.hypot(0.18, wSigma * timeToCatchSec, omegaRadPerSec * tCatchSigma)
-    );
-
-    const centerN = Math.round(thetaCatch / Math.PI);
-    let massSame = 0;
-    let massOpp = 0;
-    for (let n = centerN - 14; n <= centerN + 14; n++) {
-      const lower = (n - 0.5) * Math.PI;
-      const upper = (n + 0.5) * Math.PI;
-      const prob = normalCdf((upper - thetaCatch) / sigmaTheta) - normalCdf((lower - thetaCatch) / sigmaTheta);
-      if (Math.abs(n) % 2 === 0) {
-        massSame += prob;
-      } else {
-        massOpp += prob;
-      }
-    }
-
-    const totalMass = massSame + massOpp;
-    if (totalMass > 1e-6) {
-      pSameFace = massSame / totalMass;
-    }
+  if (wobbleFlag) {
+    // Diaconis non-flip wobble preserves initial face (N = 0)
+    predictedHalfTurnsN = 0;
+    halfTurnContinuous = 0;
+    predictedFace = calibration.initialFace;
+  } else if (omegaRadPerSec !== null && tCatchSec !== null) {
+    halfTurnContinuous = (omegaRadPerSec * tCatchSec) / Math.PI;
+    predictedHalfTurnsN = Math.round(halfTurnContinuous);
+    const sameFace = Math.abs(predictedHalfTurnsN) % 2 === 0;
+    predictedFace = sameFace
+      ? calibration.initialFace
+      : calibration.initialFace === 'HEADS'
+        ? 'TAILS'
+        : 'HEADS';
   }
 
-  const pHeads =
-    calibration.initialFace === 'HEADS' ? pSameFace : 1 - pSameFace;
-  const pTails = 1 - pHeads;
-  const predictedFace: CoinFace = pHeads >= pTails ? 'HEADS' : 'TAILS';
-  const predictionConfidence = Math.max(pHeads, pTails) * 100;
+  // 6. Transparent Physics Confidence Score (0-100%)
+  const ellipseScore = Math.max(0, Math.min(25, 25 * (1 - meanEllipseResidual * 4)));
+  const r2 = quad ? quad.rSquared : 0;
+  const parabolaScore = Math.max(0, Math.min(25, 25 * ((r2 - 0.72) / 0.28)));
 
+  const nyquistMargin =
+    flipHz !== null && flipHz > 0.1
+      ? calibration.captureFps / flipHz
+      : null;
+  const lowNyquistWarning =
+    nyquistMargin !== null
+      ? nyquistMargin < NYQUIST_MIN_RECOMMENDED_MARGIN
+      : calibration.captureFps < 60;
+  const nyquistScore =
+    nyquistMargin !== null
+      ? Math.max(0, Math.min(25, 25 * ((nyquistMargin - 2) / 14)))
+      : calibration.captureFps >= 120
+        ? 18
+        : 8;
+
+  let distanceToHalfInt: number | null = null;
+  let boundaryScore = 12;
+  if (wobbleFlag) {
+    distanceToHalfInt = 1;
+    boundaryScore = 24;
+  } else if (halfTurnContinuous !== null) {
+    const frac = halfTurnContinuous - Math.floor(halfTurnContinuous);
+    distanceToHalfInt = Math.min(1, Math.abs(frac - 0.5) * 2);
+    boundaryScore = 25 * distanceToHalfInt;
+  }
+
+  const totalScore = Math.round(
+    Math.max(0, Math.min(100, ellipseScore + parabolaScore + nyquistScore + boundaryScore))
+  );
+
+  const latestT = samples[samples.length - 1].tSec;
   let phase: KinematicsPrediction['phase'] = 'TRACKING';
-  if (timeToCatchSec !== null && timeToCatchSec <= 0.035 && samples.length >= 6) {
-    phase = 'LOCKED';
-  } else if (crossings.length >= 2 && predictionConfidence >= 72) {
-    phase = 'CONVERGING';
+  if (tCatchSec !== null && latestT >= tCatchSec * 0.96 && samples.length > 8) {
+    phase = 'LANDED';
+  } else if (cutoffTimeSec !== null && latestT >= cutoffTimeSec && cutoffSamples.length >= 5) {
+    phase = 'CUTOFF_LOCKED';
   }
-
-  const probabilityHistory = [
-    ...previousProbHistory,
-    { tSec: latest.tSec, pHeads, pTails },
-  ].slice(-180);
 
   return {
     crossingIndices,
+    cutoffIndices,
     prediction: {
       phase,
-      sampleCount: samples.length,
-      flightTimeSec: latest.tSec,
+      cutoffFraction: PREDICTION_CUTOFF_FRACTION,
+      cutoffTimeSec,
+      cutoffSampleCount: cutoffSamples.length,
+      totalSampleCount: samples.length,
+      maxMajorAxisPx,
+      autoMetersPerPixel,
       parabolaPx: quad
         ? {
-            c0: quad.c0,
-            c1: quad.c1,
-            c2: quad.c2,
+            y0: quad.y0,
+            vyPx: quad.vyPx,
+            gPx: quad.gPx,
             rSquared: quad.rSquared,
           }
         : null,
@@ -517,52 +533,53 @@ export function computeKinematicsPrediction(
       vxMetersPerSec,
       gEffMetersPerSec2,
       apexHeightMeters,
-      timeToCatchSec,
-      totalFlightSec,
+      tCatchSec,
       omegaRadPerSec,
-      omegaSigmaRadPerSec,
-      spinHz: omegaRadPerSec !== null ? omegaRadPerSec / (2 * Math.PI) : null,
-      observedHalfFlips,
-      predictedTotalHalfFlips,
-      precessionAngleDeg,
-      currentPhaseRad,
-      pHeads,
-      pTails,
+      flipHz,
+      observedCrossings: crossings.length,
+      minAspectRatio,
+      wobbleFlag,
+      predictedHalfTurnsN,
       predictedFace,
-      predictionConfidence,
+      confidence: {
+        totalScore,
+        ellipseScore,
+        meanEllipseResidual,
+        parabolaScore,
+        parabolaRSquared: r2,
+        nyquistScore,
+        nyquistMargin,
+        lowNyquistWarning,
+        boundaryScore,
+        halfTurnContinuous,
+        distanceToHalfInt,
+      },
       predictedArcPx,
       predictedCatchPointPx,
-      probabilityHistory,
     },
   };
 }
 
-export function formatMeters(m: number | null): string {
-  if (m === null || !Number.isFinite(m)) return '—';
-  return `${(m * 100).toFixed(1)} cm`;
-}
-
-export function createDetectionSample(
+export function createTrackedSample(
   id: number,
   tSec: number,
-  timestampMs: number,
   detection: CoinDetection,
-  calibration: CalibrationState,
-  frameHeight: number
+  metersPerPixel: number,
+  catchPlaneY: number
 ): TrackedSample {
-  const catchY = calibration.catchPlaneNormalizedY * frameHeight;
   return {
     id,
     tSec,
-    timestampMs,
     cxPx: detection.cx,
     cyPx: detection.cy,
-    heightMeters: (catchY - detection.cy) * calibration.metersPerPixel,
+    heightMeters: (catchPlaneY - detection.cy) * metersPerPixel,
     majorAxisPx: detection.majorAxisPx,
     minorAxisPx: detection.minorAxisPx,
     aspectRatio: detection.aspectRatio,
-    angleDeg: detection.angleDeg,
-    meanIntensity: detection.meanIntensity,
+    phiDeg: detection.phiDeg,
+    ellipseResidual: detection.ellipseResidual,
+    solidity: detection.solidity,
     isHalfFlipCrossing: false,
+    usedInCutoff: true,
   };
 }
